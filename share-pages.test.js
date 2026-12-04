@@ -50,7 +50,7 @@ require.cache["stub-firebase-admin"] = {
   exports: adminStub,
 };
 
-const { resolveEntity, shareHtml, renderCard } = require("./share-pages.js");
+const { resolveEntity, shareHtml, renderCard, androidIntentUrl, nexaSchemeUrl } = require("./share-pages.js");
 
 let pass = 0, fail = 0;
 function ok(name, cond, extra) {
@@ -100,6 +100,35 @@ function eq(name, actual, expected) {
   ok("card declares 1200x1200", /og:image:width" content="1200"/.test(html) && /og:image:height" content="1200"/.test(html));
   ok("twitter card is a large image", /name="twitter:card" content="summary_large_image"/.test(html));
   ok("title is entity-specific", /property="og:title" content="Ada Lovelace"/.test(html));
+
+  console.log("\n2b) \"Open in Nexa\" opens the APP, not the website");
+  // The card is served by the backend host but the app lives on APP_ORIGIN, so
+  // a plain href could only ever load the site. The primary button must carry
+  // an intent:// URL (Android) that names the package, and a nexa:// fallback.
+  const grpCard = shareHtml("group", "g1", g, "https://backend.test");
+  const btn = (grpCard.match(/<a class="b"[^>]*>/s) || [""])[0];
+  ok("primary button is an intent:// URL", /href="intent:\/\//.test(btn), btn);
+  ok("intent names the Android package", /package=com\.nexa\.messenger/.test(btn), btn);
+  ok("intent targets the app host, not the backend host",
+    /intent:\/\/nexa-qydr\.onrender\.com\//.test(btn) && !/intent:\/\/backend\.test/.test(btn), btn);
+  ok("intent carries the real destination as browser fallback",
+    /S\.browser_fallback_url=https%3A%2F%2Fnexa-qydr\.onrender\.com%2Fdashboard\.html/.test(btn), btn);
+  ok("intent ends with ;end", /;end"/.test(btn), btn);
+  ok("button carries a nexa:// scheme fallback",
+    /data-scheme="nexa:\/\/nexa-qydr\.onrender\.com\/dashboard\.html/.test(btn), btn);
+  ok("button carries the plain target for the final fallback",
+    /data-target="https:\/\/nexa-qydr\.onrender\.com\/dashboard\.html/.test(btn), btn);
+  ok("the browser escape hatch is still offered", /Continue in browser/.test(grpCard));
+  ok("the old 'Go to Nexa' label is gone", !/>Go to Nexa</.test(grpCard));
+
+  const intent = androidIntentUrl("https://nexa-qydr.onrender.com/watch.html?v=abc", "https://nexa-qydr.onrender.com/watch.html?v=abc");
+  ok("androidIntentUrl keeps the query string", /intent:\/\/nexa-qydr\.onrender\.com\/watch\.html\?v=abc#Intent;/.test(intent), intent);
+  const scheme = nexaSchemeUrl("https://nexa-qydr.onrender.com/dashboard.html?profile=ada");
+  ok("nexaSchemeUrl rewrites the origin to the scheme",
+    scheme === "nexa://nexa-qydr.onrender.com/dashboard.html?profile=ada", scheme);
+  ok("a bare path still produces a valid intent",
+    /intent:\/\/nexa-qydr\.onrender\.com\/dashboard\.html#Intent;/.test(androidIntentUrl("/dashboard.html")),
+    androidIntentUrl("/dashboard.html"));
 
   console.log("\n3) escaping");
   const nasty = shareHtml("profile", "u1", {

@@ -20,6 +20,7 @@
 const admin = require("firebase-admin");
 
 const APP_ORIGIN = process.env.APP_ORIGIN || "https://nexa-qydr.onrender.com";
+const ANDROID_PACKAGE = process.env.ANDROID_PACKAGE || "com.nexa.messenger";
 const CARD_SIZE = 1200;
 const CARD_TTL_MS = 6 * 60 * 60 * 1000;
 const IMAGE_TIMEOUT_MS = 8000;
@@ -355,6 +356,34 @@ const cardCache = new Map(); // key -> { buf, at }
 /* The page is served BY THE BACKEND, so og:url/og:image must point at the host
    that actually answered this request — using APP_ORIGIN (the static host)
    pointed crawlers at a /s/... URL that 404s there and no card ever rendered. */
+/* ── "Open in Nexa" hand-off ────────────────────────────────────────────────
+   The card is served by the BACKEND host, but the app lives on APP_ORIGIN, so
+   a plain <a href> could only ever load the website. These builders produce a
+   URL that asks the OS for the APP first:
+
+   - androidIntentUrl: the intent:// form. Android hands the URL to
+     com.nexa.messenger when it is installed (the APK claims APP_HOST), and
+     follows browser_fallback_url when it is not.
+   - nexaSchemeUrl: the custom scheme, for the installed PWA and as a second
+     attempt on desktop.
+
+   Both are generated server-side, so the card still works with JS disabled. */
+function androidIntentUrl(target, fallbackHref) {
+  const host = String(APP_ORIGIN).replace(/^https?:\/\//, "").replace(/\/+$/, "");
+  let path = String(target).replace(/^https?:\/\/[^/]+/, "");
+  if (!path.startsWith("/")) path = "/" + path;
+  const fb = encodeURIComponent(fallbackHref || target);
+  return "intent://" + host + path + "#Intent;scheme=https;package=" + ANDROID_PACKAGE +
+         ";S.browser_fallback_url=" + fb + ";end";
+}
+
+function nexaSchemeUrl(target) {
+  const host = String(APP_ORIGIN).replace(/^https?:\/\//, "").replace(/\/+$/, "");
+  let path = String(target).replace(/^https?:\/\/[^/]+/, "");
+  if (!path.startsWith("/")) path = "/" + path;
+  return "nexa://" + host + path;
+}
+
 function shareHtml(kind, id, entity, selfOrigin) {
   const base = selfOrigin || APP_ORIGIN;
   const pageUrl = `${base}/s/${kind}/${encodeURIComponent(id)}`;
@@ -362,6 +391,8 @@ function shareHtml(kind, id, entity, selfOrigin) {
   const title = `${entity.title} · Nexa`;
   const desc = entity.subtitle || "Join the conversation on Nexa Messenger.";
   const open = `${APP_ORIGIN}/dashboard.html`;
+  const appHref = androidIntentUrl(entity.deepLink, entity.deepLink);
+  const schemeHref = nexaSchemeUrl(entity.deepLink);
   return `<!DOCTYPE html>
 <html lang="en"><head>
 <meta charset="UTF-8">
@@ -413,8 +444,9 @@ function shareHtml(kind, id, entity, selfOrigin) {
   <div class="k">${esc(entity.badge)} on Nexa</div>
   <div class="n">${esc(entity.title)}</div>
   <div class="s">${esc(desc)}</div>
-  <a class="b" href="${esc(entity.deepLink)}">Open in Nexa</a>
-  <a class="g" href="${esc(open)}">Go to Nexa</a>
+  <a class="b" id="nxOpen" href="${esc(appHref)}" data-target="${esc(entity.deepLink)}"
+     data-scheme="${esc(schemeHref)}">Open in Nexa</a>
+  <a class="g" href="${esc(open)}">Continue in browser</a>
   <div class="h">Opens the Nexa app if you have it — otherwise continues in your browser.</div>
 </div>
 <script>
@@ -425,6 +457,53 @@ function shareHtml(kind, id, entity, selfOrigin) {
       location.replace(${JSON.stringify(entity.deepLink)});
     }
   } catch (e) {}
+
+  // The primary button must actually OPEN THE APP, not just load the website.
+  // The intent:// href does that with no JS on Android; this handler adds the
+  // custom-scheme attempt for desktop/PWA and the browser fallback, using the
+  // same visibilitychange detection join.html uses (a background timer can fire
+  // while the app is foregrounded and pull the user back out).
+  (function () {
+    var btn = document.getElementById("nxOpen");
+    if (!btn) return;
+    var target = btn.getAttribute("data-target");
+    var scheme = btn.getAttribute("data-scheme");
+    var intent = btn.getAttribute("href");
+    var isAndroid = /Android/i.test(navigator.userAgent || "");
+    var busy = false;
+
+    function attempt(url, onFail, delay) {
+      var done = false;
+      function finish() {
+        if (done) return;
+        done = true;
+        document.removeEventListener("visibilitychange", onHide);
+        clearTimeout(timer);
+        if (onFail) onFail();
+      }
+      function onHide() { if (document.visibilityState === "hidden") finish(); }
+      document.addEventListener("visibilitychange", onHide);
+      var timer = setTimeout(finish, delay || 1400);
+      try { window.location.href = url; } catch (e) { finish(); }
+    }
+
+    btn.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      if (busy) return;
+      busy = true;
+      var fallback = function () {
+        busy = false;
+        window.location.href = target;
+      };
+      if (isAndroid) {
+        attempt(intent, function () {
+          attempt(scheme, fallback, 900);
+        }, 1400);
+      } else {
+        attempt(scheme, fallback, 900);
+      }
+    });
+  })();
 </script>
 </body></html>`;
 }
@@ -485,5 +564,7 @@ module.exports = {
   resolveEntity,
   renderCard,
   shareHtml,
+  androidIntentUrl,
+  nexaSchemeUrl,
   rasterAvailable: () => !!sharp,
 };
