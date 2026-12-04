@@ -472,4 +472,10 @@ function mountShareRoutes(app) {
   });
 }
 
-module.exports = { mountShareRoutes, resolveEntity, renderCard, shareHtml };
+module.exports = {
+  mountShareRoutes,
+  resolveEntity,
+  renderCard,
+  shareHtml,
+  rasterAvailable: () => !!sharp,
+};

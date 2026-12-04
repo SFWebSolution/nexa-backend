@@ -55,19 +55,28 @@ app.get("/", (req, res) => {
   res.json({ status: "online", app: "Nexa Backend with FCM Push Notifications" });
 });
 
-app.get("/api/health", (req, res) => {
-  res.json({ status: "ok", firebase: admin.apps.length > 0 });
-});
-
 // Per-entity share pages + social preview cards (profile / group / channel /
 // video). Mounted after the health check so a failure here can never stop the
 // push endpoints from loading.
+let sharePages = null;
 try {
-  require("./share-pages").mountShareRoutes(app);
+  sharePages = require("./share-pages");
+  sharePages.mountShareRoutes(app);
   console.log("✅ Share pages mounted at /s/:kind/:id");
 } catch (e) {
   console.error("⚠️  Share pages unavailable:", e.message);
 }
+
+app.get("/api/health", (req, res) => {
+  res.json({
+    status: "ok",
+    firebase: admin.apps.length > 0,
+    // `sharp` is optional: without it cards degrade to SVG, which WhatsApp and
+    // most crawlers will NOT render. Surfacing it here makes that visible
+    // instead of showing up as "previews are broken" with no signal.
+    shareCards: sharePages ? (sharePages.rasterAvailable() ? "raster" : "svg-fallback") : "disabled",
+  });
+});
 
 /**
  * Save / Update FCM Token for a User
