@@ -5,6 +5,9 @@ const admin = require("firebase-admin");
 const { rateLimitPush, rateLimitToken } = require("./rate-limit");
 const { canNotify } = require("./push-authz");
 
+// Bump when shipping a behavioural change worth confirming in production.
+const RELEASE = "2026-11-push-authz";
+
 const app = express();
 
 /* Open CORS let ANY website call this API from a visitor's browser. Auth now
@@ -163,6 +166,10 @@ app.get("/api/health", (req, res) => {
     // most crawlers will NOT render. Surfacing it here makes that visible
     // instead of showing up as "previews are broken" with no signal.
     shareCards: sharePages ? (sharePages.rasterAvailable() ? "raster" : "svg-fallback") : "disabled",
+    // Which build is actually serving. Render silently keeps the old instance
+    // when a deploy fails, so without this a "fix" can look live while the
+    // previous code is still answering.
+    release: RELEASE,
   });
 });
 
