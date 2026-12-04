@@ -59,6 +59,16 @@ app.get("/api/health", (req, res) => {
   res.json({ status: "ok", firebase: admin.apps.length > 0 });
 });
 
+// Per-entity share pages + social preview cards (profile / group / channel /
+// video). Mounted after the health check so a failure here can never stop the
+// push endpoints from loading.
+try {
+  require("./share-pages").mountShareRoutes(app);
+  console.log("✅ Share pages mounted at /s/:kind/:id");
+} catch (e) {
+  console.error("⚠️  Share pages unavailable:", e.message);
+}
+
 /**
  * Save / Update FCM Token for a User
  * POST /api/save-token
