@@ -188,13 +188,18 @@ async function renderCard({ title, subtitle, imageUrl, badge, seed }) {
     }
   }
   if (parts.length === 1) {
-    // No usable image: an initials tile, which reads better than an empty hole.
+    // No usable image. A video without a thumbnail gets a play glyph — caption
+    // initials on a video card read as a bug, not a placeholder.
+    const glyph = badge === "Video"
+      ? `<path d="M ${artSize / 2 - 46} ${artSize / 2 - 76} L ${artSize / 2 + 84} ${artSize / 2}
+                L ${artSize / 2 - 46} ${artSize / 2 + 76} Z" fill="#ffffff"/>`
+      : `<text x="${artSize / 2}" y="${artSize / 2 + 62}" text-anchor="middle"
+               font-family="sans-serif" font-size="180" font-weight="800"
+               fill="#ffffff">${esc(initials(title))}</text>`;
     parts.push(Buffer.from(
       `<svg xmlns="http://www.w3.org/2000/svg" width="${artSize}" height="${artSize}">
          <rect width="${artSize}" height="${artSize}" rx="86" ry="86" fill="${accent}"/>
-         <text x="${artSize / 2}" y="${artSize / 2 + 62}" text-anchor="middle"
-               font-family="sans-serif" font-size="180" font-weight="800"
-               fill="#ffffff">${esc(initials(title))}</text>
+         ${glyph}
        </svg>`));
   }
 
@@ -329,6 +334,9 @@ async function resolveEntity(kind, id) {
     const d = await db.collection("videos").doc(id).get();
     if (!d.exists) return null;
     const v = d.data() || {};
+    // Videos carry visibility; a private one must not get a public card just
+    // because someone pasted its id into a share URL.
+    if (v.visibility && v.visibility !== "public") return null;
     return {
       title: v.caption || v.title || "Watch on Nexa",
       subtitle: v.authorName ? "by " + v.authorName : "Nexa video",

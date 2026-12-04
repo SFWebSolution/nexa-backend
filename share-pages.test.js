@@ -87,6 +87,12 @@ function eq(name, actual, expected) {
   eq("unknown entity resolves to null", await resolveEntity("profile", "nope"), null);
   eq("unknown kind resolves to null", await resolveEntity("bogus", "u1"), null);
 
+  // A private video must not get a public preview card.
+  DATA.videos.vpriv = { caption: "Secret draft", authorName: "Ama", visibility: "private" };
+  eq("private video resolves to null", await resolveEntity("video", "vpriv"), null);
+  DATA.videos.vpub = { caption: "Public clip", authorName: "Ama", visibility: "public" };
+  ok("public video still resolves", (await resolveEntity("video", "vpub")).title === "Public clip");
+
   console.log("\n2) og tags point at the host that served the page");
   const html = shareHtml("profile", "u1", p, "https://backend.test");
   ok("og:url uses the request origin", /property="og:url" content="https:\/\/backend\.test\/s\/profile\/u1"/.test(html));
@@ -118,6 +124,12 @@ function eq(name, actual, expected) {
     imageUrl: "", badge: "Profile", seed: "p:2",
   });
   ok("very long names still render", Buffer.isBuffer(long) && long.length > 1000);
+
+  // A video with no thumbnail should still produce a card (play glyph, not a hole).
+  const noThumb = await renderCard({
+    title: "Sunset over Accra", subtitle: "by Ama", imageUrl: "", badge: "Video", seed: "v:1",
+  });
+  ok("video without a thumbnail still renders", Buffer.isBuffer(noThumb) && noThumb.length > 1000);
 
   console.log("\n" + (fail === 0 ? "\u2713 PASSED" : "\u2717 FAILED") + " — " + pass + " passed, " + fail + " failed");
   process.exit(fail === 0 ? 0 : 1);
