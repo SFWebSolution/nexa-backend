@@ -21,6 +21,27 @@ const admin = require("firebase-admin");
 
 const APP_ORIGIN = process.env.APP_ORIGIN || "https://nexa-qydr.onrender.com";
 const ANDROID_PACKAGE = process.env.ANDROID_PACKAGE || "com.nexa.messenger";
+
+/* Each entity kind has its own page on the app host, so a profile link looks
+   like a profile link. The pages are static shells: they carry no og: tags
+   (a static host cannot vary them), so this backend stays the source of the
+   per-entity tags and preview card. */
+const PAGE_FILES = {
+  profile: "profile.html",
+  channel: "channel.html",
+  group: "group.html",
+  video: "video.html",
+};
+
+function sharePageUrl(kind, id) {
+  const file = PAGE_FILES[kind];
+  if (!file) return APP_ORIGIN + "/";
+  return APP_ORIGIN + "/" + file + "?id=" + encodeURIComponent(id);
+}
+
+function cardUrl(kind, id) {
+  return APP_ORIGIN + "/s/" + kind + "/" + encodeURIComponent(id) + "/image.png";
+}
 const CARD_SIZE = 1200;
 const CARD_TTL_MS = 6 * 60 * 60 * 1000;
 const IMAGE_TIMEOUT_MS = 8000;
@@ -386,8 +407,11 @@ function nexaSchemeUrl(target) {
 
 function shareHtml(kind, id, entity, selfOrigin) {
   const base = selfOrigin || APP_ORIGIN;
-  const pageUrl = `${base}/s/${kind}/${encodeURIComponent(id)}`;
-  const imgUrl = `${pageUrl}/image.png`;
+  /* og:url is the page people actually share (the entity's own page on the app
+     host). og:image must stay on THIS host, because this backend is what
+     renders the per-entity card — the app host is static and cannot. */
+  const pageUrl = sharePageUrl(kind, id);
+  const imgUrl = `${base}/s/${kind}/${encodeURIComponent(id)}/image.png`;
   const title = `${entity.title} · Nexa`;
   const desc = entity.subtitle || "Join the conversation on Nexa Messenger.";
   const open = `${APP_ORIGIN}/dashboard.html`;
@@ -508,7 +532,56 @@ function shareHtml(kind, id, entity, selfOrigin) {
 </body></html>`;
 }
 
+/* True when the request is a link-preview crawler rather than a person.
+   Crawlers are the only clients that need the injected og: tags; everyone else
+   gets the static shell, which keeps the fast path fast. Deliberately does NOT
+   match a bare "Mozilla/5.0" -- that is every browser. */
+const CRAWLER_UA = /(facebookexternalhit|facebot|whatsapp|telegrambot|twitterbot|slackbot|linkedinbot|discordbot|skypeuripreview|pinterest|embedly|redditbot|googlebot|bingbot|applebot|iframely|outbrain|vkshare|w3c_validator|quora link preview|mastodon|bluesky|cardyb|dingtalk|line\/|kakaotalk|viber)/i;
+
+function wantsHtml(req) {
+  const ua = String(req.get("user-agent") || "");
+  if (!ua) return false;             // a bare curl is not a preview crawler
+  if (CRAWLER_UA.test(ua)) return true;
+  // Some clients send only a bot hint in the accept header.
+  const accept = String(req.get("accept") || "");
+  return /text\/html/.test(accept) && /bot|preview|crawler|spider/i.test(ua);
+}
+
 function mountShareRoutes(app) {
+  /* The app host is STATIC: profile.html?channel.html/etc. are plain shells with
+     no og: tags, because one static file cannot describe every profile. A
+     crawler only ever fetches raw HTML, so the same URLs are ALSO answered here
+     with the per-entity tags injected. Real browsers never see this route -- it
+     only fires when a bot asks (see wantsHtml() below), so users get the fast
+     static page and previews still work.
+
+     This is why the links live under the entity's own name rather than /s/:
+     the page a person shares and the page a crawler reads are the same URL. */
+  const KIND_BY_FILE = {
+    "profile.html": "profile",
+    "channel.html": "channel",
+    "group.html": "group",
+    "video.html": "video",
+  };
+
+  app.get(["/profile.html", "/channel.html", "/group.html", "/video.html"], async (req, res, next) => {
+    const kind = KIND_BY_FILE[String(req.path).replace(/^\//, "")];
+    const id = req.query.id;
+    // No id, or a human (not a bot) -> let the static host serve the shell.
+    if (!kind || !id || !wantsHtml(req)) return next();
+    try {
+      const entity = await resolveEntity(kind, String(id));
+      if (!entity) return res.status(404).send("This link is invalid or has expired.");
+      res.set("Content-Type", "text/html; charset=utf-8");
+      res.set("Cache-Control", "public, max-age=0, s-maxage=300");
+      const proto = req.get("x-forwarded-proto") || req.protocol || "https";
+      res.send(shareHtml(kind, String(id), entity, `${proto}://${req.get("host")}`));
+    } catch (e) {
+      console.error("share page error:", e.message);
+      res.status(500).send("Could not load this link.");
+    }
+  });
+
   app.get("/s/:kind/:id", async (req, res) => {
     const { kind, id } = req.params;
     try {
@@ -564,6 +637,9 @@ module.exports = {
   resolveEntity,
   renderCard,
   shareHtml,
+  sharePageUrl,
+  cardUrl,
+  wantsHtml,
   androidIntentUrl,
   nexaSchemeUrl,
   rasterAvailable: () => !!sharp,
