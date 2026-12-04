@@ -6,7 +6,7 @@ const { rateLimitPush, rateLimitToken } = require("./rate-limit");
 const { canNotify } = require("./push-authz");
 
 // Bump when shipping a behavioural change worth confirming in production.
-const RELEASE = "2026-11-push-authz";
+const RELEASE = "2026-11-push-authz-follow";
 
 const app = express();
 
