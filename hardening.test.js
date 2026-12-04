@@ -5,8 +5,15 @@ const adminStub = {
   apps: [{}], initializeApp: () => {}, credential: { cert: () => ({}) },
   auth: () => ({ verifyIdToken: async (t) => (t === "T" ? { uid: "alice" } : Promise.reject(Object.assign(new Error("x"), { code: "auth/argument-error" }))) }),
   firestore: Object.assign(() => ({
-    collection: () => ({
-      doc: () => ({ get: async () => ({ exists: true, data: () => ({ fcmTokens: ["dev"] }) }), set: async () => {}, update: async () => {} }),
+    collection: (name) => ({
+      // Sender "sender" and target "victim" are connected, so these tests
+      // exercise the notification-URL rules rather than the relationship gate.
+      doc: () => ({ get: async () => ({
+        exists: true,
+        data: () => name === "connections"
+          ? { members: ["alice", "victim"], status: "accepted" }
+          : { fcmTokens: ["dev"] },
+      }), set: async () => {}, update: async () => {} }),
       where: () => ({ limit: () => ({ get: async () => ({ empty: true, docs: [] }) }) }),
     }),
   }), { FieldValue: { arrayUnion: (v) => v, arrayRemove: (v) => v, serverTimestamp: () => 1 } }),

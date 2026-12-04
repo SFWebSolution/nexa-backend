@@ -3,6 +3,7 @@ const express = require("express");
 const cors = require("cors");
 const admin = require("firebase-admin");
 const { rateLimitPush, rateLimitToken } = require("./rate-limit");
+const { canNotify } = require("./push-authz");
 
 const app = express();
 
@@ -330,7 +331,20 @@ app.post("/api/send-notification-bulk", requireUser, rateLimitPush, async (req, 
       return res.status(400).json({ error: "Missing targetUids or title" });
     }
     // Cap the fan-out so a malformed/abusive call can't melt the instance.
-    const uids = [...new Set(targetUids.filter(u => typeof u === "string" && u))].slice(0, 500);
+    const requested = [...new Set(targetUids.filter(u => typeof u === "string" && u))].slice(0, 500);
+
+    // The recipient list is a FILTER, not a grant. Every entry is re-checked
+    // against a real relationship, so a caller cannot fan a message out to
+    // strangers by simply listing their uids.
+    const uids = [];
+    for (const uid of requested) {
+      const allowed = await canNotify(db, req.authUid, uid, data);
+      if (allowed.ok) uids.push(uid);
+      else console.warn(`Bulk push skipped (${allowed.reason}): ${req.authUid} -> ${uid}`);
+    }
+    if (!uids.length) {
+      return res.status(403).json({ success: false, error: "You cannot notify these users" });
+    }
 
     let sent = 0, failed = 0, devices = 0, pruned = 0;
     for (const uid of uids) {
@@ -553,6 +567,16 @@ app.post("/api/send-notification", requireUser, rateLimitPush, async (req, res) 
     const { targetUid, title, body, icon, data } = req.body;
     if (!targetUid || !title) {
       return res.status(400).json({ error: "Missing targetUid or title" });
+    }
+
+    // The caller may only notify someone they actually have a relationship
+    // with (connection / shared group / channel they administer). Without this
+    // any signed-in user could push arbitrary text — e.g. a fake "your account
+    // is suspended" — to any stranger.
+    const allowed = await canNotify(db, req.authUid, targetUid, data);
+    if (!allowed.ok) {
+      console.warn(`Push refused (${allowed.reason}): ${req.authUid} -> ${targetUid}`);
+      return res.status(403).json({ success: false, error: "You cannot notify this user" });
     }
 
     const userDoc = await db.collection("users").doc(targetUid).get();

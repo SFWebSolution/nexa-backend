@@ -23,9 +23,16 @@ const adminStub = {
   }),
   firestore: Object.assign(
     () => ({
-      collection: () => ({
+      collection: (name) => ({
         doc: () => ({
-          get: async () => ({ exists: true, data: () => ({ fcmTokens: ["tok"] }) }),
+          get: async () => ({
+            exists: true,
+            // alice and bob are connected, so the "real app still works"
+            // assertions exercise the endpoint rather than the gate.
+            data: () => name === "connections"
+              ? { members: ["alice", "bob"], status: "accepted" }
+              : { fcmTokens: ["tok"] },
+          }),
           set: async () => {}, update: async () => {},
         }),
         where: () => ({ limit: () => ({ get: async () => ({ empty: true, docs: [] }) }) }),
@@ -95,6 +102,9 @@ setTimeout(async () => {
     (await get("/api/push-diagnostics?uid=alice", alice)) === 200);
   ok("send-notification works for a signed-in sender",
     (await post("/api/send-notification", { targetUid: "bob", title: "hi" }, alice)) === 200);
+  // The relationship gate: alice is connected to bob but NOT to "stranger".
+  ok("send-notification refuses a stranger",
+    (await post("/api/send-notification", { targetUid: "stranger", title: "hi" }, alice)) === 403);
 
   console.log("\n5) the unauthenticated by-token route is gone");
   ok("send-notification-by-token is removed",
