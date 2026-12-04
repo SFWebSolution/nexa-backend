@@ -118,7 +118,15 @@ function eq(name, actual, expected) {
     /data-scheme="nexa:\/\/nexa-qydr\.onrender\.com\/dashboard\.html/.test(btn), btn);
   ok("button carries the plain target for the final fallback",
     /data-target="https:\/\/nexa-qydr\.onrender\.com\/dashboard\.html/.test(btn), btn);
-  ok("the site escape hatch is still offered", />Go to Nexa</.test(grpCard));
+  ok("the browser escape hatch is labelled plainly", />Open in browser</.test(grpCard));
+  ok("the old ambiguous 'Go to Nexa' label is gone", !/>Go to Nexa</.test(grpCard));
+  // The tap must try the custom scheme FIRST. The APK's https App Links only
+  // cover /join.html and /watch.html, so an intent:// to dashboard.html matches
+  // no filter and Android falls straight through to the browser.
+  ok("the custom scheme is attempted before the intent",
+    grpCard.indexOf('attempt(scheme, function () {') > -1 &&
+    grpCard.indexOf('attempt(scheme, function () {') < grpCard.indexOf('attempt(intent, fallback'));
+  ok("the intent is still tried as a second attempt", /attempt\(intent, fallback/.test(grpCard));
   ok("the site button points at the app host", /<a class="g" href="https:\/\/nexa-qydr\.onrender\.com\/dashboard\.html"/.test(grpCard));
 
   const intent = androidIntentUrl("https://nexa-qydr.onrender.com/watch.html?v=abc", "https://nexa-qydr.onrender.com/watch.html?v=abc");

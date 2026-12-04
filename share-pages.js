@@ -446,7 +446,7 @@ function shareHtml(kind, id, entity, selfOrigin) {
   <div class="s">${esc(desc)}</div>
   <a class="b" id="nxOpen" href="${esc(appHref)}" data-target="${esc(entity.deepLink)}"
      data-scheme="${esc(schemeHref)}">Open in Nexa</a>
-  <a class="g" href="${esc(open)}">Go to Nexa</a>
+  <a class="g" href="${esc(open)}">Open in browser</a>
   <div class="h">Opens the Nexa app if you have it — otherwise continues in your browser.</div>
 </div>
 <script>
@@ -495,10 +495,17 @@ function shareHtml(kind, id, entity, selfOrigin) {
         busy = false;
         window.location.href = target;
       };
+      /* The custom scheme goes FIRST on Android. The APK claims the https App
+         Links only for /join.html and /watch.html, so an intent:// aimed at
+         dashboard.html?joinGroup=... matches NO filter and Android fires
+         browser_fallback_url at once -- the tap landed on the website instead of
+         opening the app. nexa:// is claimed for the whole host, so it does open
+         the app. The intent is still tried after it, for a build that only
+         answers https links. */
       if (isAndroid) {
-        attempt(intent, function () {
-          attempt(scheme, fallback, 900);
-        }, 1400);
+        attempt(scheme, function () {
+          attempt(intent, fallback, 1200);
+        }, 1200);
       } else {
         attempt(scheme, fallback, 900);
       }
