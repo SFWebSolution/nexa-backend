@@ -4,8 +4,25 @@ const cors = require("cors");
 const admin = require("firebase-admin");
 
 const app = express();
-app.use(cors());
-app.use(express.json());
+
+/* Open CORS let ANY website call this API from a visitor's browser. Auth now
+   rides on a Bearer token, so keep the allowed origins explicit. Share pages
+   are opened cross-origin by crawlers, but those are plain GETs that need no
+   CORS; the API itself is only called by the Nexa app. */
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGIN ||
+  "https://nexa-qydr.onrender.com,https://nexa-install.onrender.com")
+  .split(",").map((s) => s.trim()).filter(Boolean);
+app.use(cors({
+  origin(origin, cb) {
+    // No Origin = a server-to-server or native call, not a browser page.
+    if (!origin || ALLOWED_ORIGINS.includes(origin)) return cb(null, true);
+    return cb(null, false);
+  },
+  methods: ["GET", "POST", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization", "X-Admin-Secret"],
+  maxAge: 86400
+}));
+app.use(express.json({ limit: "256kb" }));
 
 // Initialize Firebase Admin SDK
 if (!admin.apps.length) {
@@ -36,6 +53,75 @@ if (!admin.apps.length) {
 const db = admin.firestore();
 
 // ── Admin endpoints guard ───────────────────────────────────────────────────
+/* Verifies the caller's Firebase ID token and pins the request to that account.
+   Without this every push route trusted a uid sent in the request body, so
+   anyone could register their own device onto someone else's account (and
+   receive that person's messages) or send unlimited pushes to any user. */
+async function requireUser(req, res, next) {
+  try {
+    const header = req.get("Authorization") || "";
+    const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+    if (!match) {
+      return res.status(401).json({ success: false, error: "Sign-in required" });
+    }
+    const decoded = await admin.auth().verifyIdToken(match[1]);
+    if (!decoded || !decoded.uid) {
+      return res.status(401).json({ success: false, error: "Invalid session" });
+    }
+    req.authUid = decoded.uid;
+    next();
+  } catch (err) {
+    // Never echo the verifier's message: it distinguishes expired from forged.
+    console.warn("Auth rejected:", err && err.code ? err.code : "unknown");
+    return res.status(401).json({ success: false, error: "Invalid or expired session" });
+  }
+}
+
+/* Same check, but tolerates a MISSING header: used only for the legacy native
+   token path (see ALLOW_LEGACY_NATIVE_TOKEN). A header that is present but
+   invalid is still rejected, so a forged token can never downgrade itself to
+   the legacy path. */
+async function optionalUser(req, res, next) {
+  const header = req.get("Authorization") || "";
+  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+  if (!match) {
+    if (header.trim()) return res.status(401).json({ success: false, error: "Invalid session" });
+    return next();
+  }
+  try {
+    const decoded = await admin.auth().verifyIdToken(match[1]);
+    if (!decoded || !decoded.uid) {
+      return res.status(401).json({ success: false, error: "Invalid session" });
+    }
+    req.authUid = decoded.uid;
+    next();
+  } catch (err) {
+    console.warn("Auth rejected (legacy route):", err && err.code ? err.code : "unknown");
+    return res.status(401).json({ success: false, error: "Invalid or expired session" });
+  }
+}
+
+/* Migration shim for /api/save-token ONLY — every other route requires auth.
+   The published APK's MainActivity posts its native FCM token from Java, which
+   has no Firebase ID token to present, and Android WebView cannot obtain a web
+   push token either. Rejecting it outright would silently stop push for new
+   installs until a rebuilt APK ships.
+   Default ON so nothing breaks. It is the ONLY unauthenticated write left, it
+   is logged on every use, and callers that DO present a token are still held to
+   their own uid. Flip to "false" once the APK sends an Authorization header
+   (web -> NexaAndroid.setIdToken) to close the last gap. */
+const ALLOW_LEGACY_NATIVE_TOKEN = process.env.ALLOW_LEGACY_NATIVE_TOKEN !== "false";
+
+/* The uid in the body must be the authenticated user's own. This is what stops
+   an attacker attaching their FCM token to a victim's account. */
+function requireSelf(req, res, uid) {
+  if (!uid || String(uid) !== String(req.authUid)) {
+    res.status(403).json({ success: false, error: "You can only act on your own account" });
+    return false;
+  }
+  return true;
+}
+
 // /api/admin/* can edit/ban/delete ANY user, so every call must carry the
 // X-Admin-Secret header matching the ADMIN_SECRET env var. admin.html sends
 // it via its ADMIN_SECRET const.
@@ -83,10 +169,19 @@ app.get("/api/health", (req, res) => {
  * POST /api/save-token
  * Body: { uid, token }
  */
-app.post("/api/save-token", async (req, res) => {
+app.post("/api/save-token", ALLOW_LEGACY_NATIVE_TOKEN ? optionalUser : requireUser, async (req, res) => {
   try {
     const { uid, token, ua, platform } = req.body;
-    if (!uid || !token) {
+    // Authenticated callers may only touch their own account. The legacy path
+    // is the only unauthenticated case and is logged so it can be spotted.
+    if (req.authUid) {
+      if (!requireSelf(req, res, uid)) return;
+    } else if (!ALLOW_LEGACY_NATIVE_TOKEN) {
+      return res.status(401).json({ success: false, error: "Sign-in required" });
+    } else {
+      console.warn(`\u26a0\ufe0f  Unauthenticated save-token for ${uid} (legacy native path)`);
+    }
+    if (!token) {
       return res.status(400).json({ error: "Missing uid or token" });
     }
 
@@ -124,10 +219,11 @@ app.post("/api/save-token", async (req, res) => {
  * POST /api/delete-token
  * Body: { uid, token }
  */
-app.post("/api/delete-token", async (req, res) => {
+app.post("/api/delete-token", requireUser, async (req, res) => {
   try {
     const { uid, token } = req.body;
-    if (!uid || !token) {
+    if (!requireSelf(req, res, uid)) return;
+    if (!token) {
       return res.status(400).json({ error: "Missing uid or token" });
     }
 
@@ -149,10 +245,11 @@ app.post("/api/delete-token", async (req, res) => {
  * POST /api/test-push  Body: { uid }
  * Lets a single device verify end-to-end delivery without a second account.
  */
-app.post("/api/test-push", async (req, res) => {
+app.post("/api/test-push", requireUser, async (req, res) => {
   try {
     const { uid } = req.body;
-    if (!uid) return res.status(400).json({ error: "Missing uid" });
+    // Only ever your own devices: this reveals device metadata otherwise.
+    if (!requireSelf(req, res, uid)) return;
     const userDoc = await db.collection("users").doc(uid).get();
     if (!userDoc.exists) return res.status(404).json({ error: "User not found" });
     const ud = userDoc.data();
@@ -193,10 +290,11 @@ app.post("/api/test-push", async (req, res) => {
  * "no notifications" report can tell "never registered" apart from
  * "registered but not delivering".
  */
-app.get("/api/push-diagnostics", async (req, res) => {
+app.get("/api/push-diagnostics", requireUser, async (req, res) => {
   try {
     const uid = req.query.uid;
-    if (!uid) return res.status(400).json({ error: "Missing uid" });
+    // Own account only: this lists registered device user-agents.
+    if (!requireSelf(req, res, uid)) return;
     const userDoc = await db.collection("users").doc(uid).get();
     if (!userDoc.exists) return res.status(404).json({ error: "User not found" });
     const ud = userDoc.data();
@@ -224,7 +322,7 @@ app.get("/api/push-diagnostics", async (req, res) => {
  * POST /api/send-notification-bulk
  * Body: { targetUids: [], title, body, icon, data }
  */
-app.post("/api/send-notification-bulk", async (req, res) => {
+app.post("/api/send-notification-bulk", requireUser, async (req, res) => {
   try {
     const { targetUids, title, body, icon, data } = req.body;
     if (!Array.isArray(targetUids) || !targetUids.length || !title) {
@@ -428,7 +526,7 @@ async function sendAndCleanup(payload, tokens, targetLabel) {
  * POST /api/send-notification
  * Body: { targetUid, title, body, icon, data }
  */
-app.post("/api/send-notification", async (req, res) => {
+app.post("/api/send-notification", requireUser, async (req, res) => {
   try {
     const { targetUid, title, body, icon, data } = req.body;
     if (!targetUid || !title) {
@@ -479,50 +577,6 @@ app.post("/api/send-notification", async (req, res) => {
   }
 });
 
-/**
- * Send Push Notification directly by FCM Token(s)
- * POST /api/send-notification-by-token
- * Body: { token (string) OR tokens (string[]), title, body, icon, data }
- *
- * Use this when you already have the FCM token and don't need a UID lookup.
- * Works even if the user has never opened the app — as long as the token
- * is valid and the browser has granted notification permission previously.
- */
-app.post("/api/send-notification-by-token", async (req, res) => {
-  try {
-    const { token, tokens: rawTokens, title, body, icon, data } = req.body;
-
-    // Accept either a single `token` string or an array of `tokens`
-    let tokens = [];
-    if (Array.isArray(rawTokens) && rawTokens.length > 0) {
-      tokens = rawTokens.filter(t => typeof t === "string" && t.length > 0);
-    } else if (typeof token === "string" && token.length > 0) {
-      tokens = [token];
-    }
-
-    if (tokens.length === 0) {
-      return res.status(400).json({ error: "Missing token or tokens" });
-    }
-    if (!title) {
-      return res.status(400).json({ error: "Missing title" });
-    }
-
-    // Deduplicate
-    tokens = [...new Set(tokens)];
-
-    const payload = buildFCMPayload(title, body, icon, data, tokens);
-    const { response } = await sendAndCleanup(payload, tokens, "direct token(s)");
-
-    return res.json({
-      success: true,
-      successCount: response.successCount,
-      failureCount: response.failureCount
-    });
-  } catch (err) {
-    console.error("❌ Error sending push notification by token:", err);
-    return res.status(500).json({ error: err.message });
-  }
-});
 
 /**
  * Admin: Edit User Profile
