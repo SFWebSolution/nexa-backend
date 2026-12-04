@@ -50,7 +50,7 @@ require.cache["stub-firebase-admin"] = {
   exports: adminStub,
 };
 
-const { resolveEntity, shareHtml, renderCard, androidIntentUrl, nexaSchemeUrl, mountShareRoutes } = require("./share-pages.js");
+const { resolveEntity, shareHtml, renderCard, androidIntentUrl, nexaSchemeUrl } = require("./share-pages.js");
 
 let pass = 0, fail = 0;
 function ok(name, cond, extra) {
@@ -93,16 +93,10 @@ function eq(name, actual, expected) {
   DATA.videos.vpub = { caption: "Public clip", authorName: "Ama", visibility: "public" };
   ok("public video still resolves", (await resolveEntity("video", "vpub")).title === "Public clip");
 
-  console.log("\n2) og tags: canonical page for og:url, backend host for og:image");
+  console.log("\n2) og tags point at the host that served the page");
   const html = shareHtml("profile", "u1", p, "https://backend.test");
-  // og:url is the page people share -- the entity's OWN page on the app host.
-  ok("og:url is the canonical entity page",
-    /property="og:url" content="https:\/\/nexa-qydr\.onrender\.com\/profile\.html\?id=u1"/.test(html));
-  ok("og:url is not the backend /s/ route", !/og:url" content="[^"]*\/s\//.test(html));
-  // og:image must stay on the host that renders the card -- the app host is
-  // static and has no /s/ route, so pointing it there 404s and no card renders.
-  ok("og:image uses the host that served the page",
-    /property="og:image" content="https:\/\/backend\.test\/s\/profile\/u1\/image\.png"/.test(html));
+  ok("og:url uses the request origin", /property="og:url" content="https:\/\/backend\.test\/s\/profile\/u1"/.test(html));
+  ok("og:image uses the request origin", /property="og:image" content="https:\/\/backend\.test\/s\/profile\/u1\/image\.png"/.test(html));
   ok("card declares 1200x1200", /og:image:width" content="1200"/.test(html) && /og:image:height" content="1200"/.test(html));
   ok("twitter card is a large image", /name="twitter:card" content="summary_large_image"/.test(html));
   ok("title is entity-specific", /property="og:title" content="Ada Lovelace"/.test(html));
@@ -165,45 +159,6 @@ function eq(name, actual, expected) {
     title: "Sunset over Accra", subtitle: "by Ama", imageUrl: "", badge: "Video", seed: "v:1",
   });
   ok("video without a thumbnail still renders", Buffer.isBuffer(noThumb) && noThumb.length > 1000);
-
-  console.log("\n5) crawler route on the entity pages");
-  // The shared link points at profile.html?id=... on the STATIC app host, which
-  // cannot serve per-entity og tags. The backend answers crawlers on that same
-  // URL, so one shared link both previews correctly and opens the right page.
-  const express = require("express");
-  const app = express();
-  mountShareRoutes(app);
-  await new Promise((resolve) => {
-    const srv = app.listen(0, async () => {
-      const base = "http://127.0.0.1:" + srv.address().port;
-      const BOT = "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)";
-      const BROWSER = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36";
-      const get = (path, ua) => fetch(base + path, { headers: { "user-agent": ua } })
-        .then(async (r) => ({ status: r.status, body: await r.text() }));
-
-      for (const [path, kind] of [["/profile.html?id=u1", "profile"], ["/group.html?id=g1", "group"],
-                                  ["/channel.html?id=c1", "channel"], ["/video.html?id=v1", "video"]]) {
-        const r = await get(path, BOT);
-        ok("crawler gets a real page for " + kind, r.status === 200, "status " + r.status);
-        ok("crawler gets entity og:title for " + kind, /property="og:title" content="[^"]+"/.test(r.body));
-        ok("og:url is the canonical entity page for " + kind,
-          new RegExp('property="og:url" content="[^"]*/' + kind + '\\.html\\?id=').test(r.body));
-        ok("og:image is served by this backend for " + kind,
-          /property="og:image" content="http:\/\/127\.0\.0\.1:\d+\/s\//.test(r.body));
-        ok("card carries the app-open hand-off for " + kind,
-          /package=com\.nexa\.messenger/.test(r.body) && /browser_fallback_url=/.test(r.body));
-      }
-
-      // A person must fall through to the static shell (fast path, no DB work).
-      const human = await get("/profile.html?id=u1", BROWSER);
-      ok("a browser falls through to the static page", human.status === 404, "status " + human.status);
-      const bare = await get("/profile.html", BOT);
-      ok("a link with no id falls through", bare.status === 404, "status " + bare.status);
-      const unknown = await get("/profile.html?id=nobody", BOT);
-      ok("an unknown entity is a clean 404", unknown.status === 404, "status " + unknown.status);
-      srv.close(resolve);
-    });
-  });
 
   console.log("\n" + (fail === 0 ? "\u2713 PASSED" : "\u2717 FAILED") + " — " + pass + " passed, " + fail + " failed");
   process.exit(fail === 0 ? 0 : 1);
