@@ -384,6 +384,25 @@ function nexaSchemeUrl(target) {
   return "nexa://" + host + path;
 }
 
+/* Aim the intent at a path the installed APK actually claims. Android opens an
+   app only when scheme+host+path match a filter; otherwise it falls through to
+   browser_fallback_url and the tap lands on the website. The APK declares App
+   Links for /join.html and /watch.html only, so:
+     group / channel -> join.html?joinGroup|joinChannel=<code>  (claimed, and
+                        exactly the page that performs the join)
+     video           -> watch.html?v=<id>                        (claimed)
+     profile         -> left alone; no claimed path exists for it, so the
+                        nexa:// attempt (claimed for the whole host) is what
+                        opens the app there.
+   Query strings are preserved, so the app receives the real destination. */
+function appLinkTarget(kind, deepLink) {
+  const url = String(deepLink || "");
+  if (kind === "group" || kind === "channel") {
+    return url.replace("/dashboard.html", "/join.html");
+  }
+  return url;
+}
+
 function shareHtml(kind, id, entity, selfOrigin) {
   const base = selfOrigin || APP_ORIGIN;
   const pageUrl = `${base}/s/${kind}/${encodeURIComponent(id)}`;
@@ -391,7 +410,12 @@ function shareHtml(kind, id, entity, selfOrigin) {
   const title = `${entity.title} · Nexa`;
   const desc = entity.subtitle || "Join the conversation on Nexa Messenger.";
   const open = `${APP_ORIGIN}/dashboard.html`;
-  const appHref = androidIntentUrl(entity.deepLink, entity.deepLink);
+  /* The intent must target a path the APK actually claims, or Android matches
+     no filter and jumps straight to the browser. Its verified App Links cover
+     /join.html and /watch.html, so aim there and carry the real destination in
+     the query, which the app then loads. */
+  const intentTarget = appLinkTarget(kind, entity.deepLink);
+  const appHref = androidIntentUrl(intentTarget, entity.deepLink);
   const schemeHref = nexaSchemeUrl(entity.deepLink);
   return `<!DOCTYPE html>
 <html lang="en"><head>

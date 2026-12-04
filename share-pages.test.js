@@ -129,6 +129,26 @@ function eq(name, actual, expected) {
   ok("the intent is still tried as a second attempt", /attempt\(intent, fallback/.test(grpCard));
   ok("the site button points at the app host", /<a class="g" href="https:\/\/nexa-qydr\.onrender\.com\/dashboard\.html"/.test(grpCard));
 
+  // The intent must hit a path the APK declares as an App Link, or Android
+  // matches nothing and jumps to the browser (the reported "clicking Open in
+  // Nexa opens the site" bug). Claimed paths: /join.html and /watch.html.
+  const intentFor = (kind, deepLink) => {
+    const html = shareHtml(kind, "x1", { title: "T", subtitle: "", badge: "B", deepLink, imageUrl: null }, "https://b.test");
+    return (html.match(/href="(intent:[^"]*)"/) || [""])[1];
+  };
+  const grp = intentFor("group", "https://nexa-qydr.onrender.com/dashboard.html?joinGroup=grp_code");
+  ok("group intent targets the claimed join.html path",
+    /intent:\/\/nexa-qydr\.onrender\.com\/join\.html\?joinGroup=grp_code/.test(grp), grp);
+  const chan = intentFor("channel", "https://nexa-qydr.onrender.com/dashboard.html?joinChannel=chan_code");
+  ok("channel intent targets the claimed join.html path",
+    /intent:\/\/nexa-qydr\.onrender\.com\/join\.html\?joinChannel=chan_code/.test(chan), chan);
+  const vid = intentFor("video", "https://nexa-qydr.onrender.com/watch.html?v=v1");
+  ok("video intent targets the claimed watch.html path",
+    /intent:\/\/nexa-qydr\.onrender\.com\/watch\.html\?v=v1/.test(vid), vid);
+  // Whatever the intent points at, the browser fallback stays the real page.
+  ok("the browser fallback still points at the real destination",
+    /browser_fallback_url=https%3A%2F%2Fnexa-qydr\.onrender\.com%2Fdashboard\.html%3FjoinGroup/.test(grp), grp);
+
   const intent = androidIntentUrl("https://nexa-qydr.onrender.com/watch.html?v=abc", "https://nexa-qydr.onrender.com/watch.html?v=abc");
   ok("androidIntentUrl keeps the query string", /intent:\/\/nexa-qydr\.onrender\.com\/watch\.html\?v=abc#Intent;/.test(intent), intent);
   const scheme = nexaSchemeUrl("https://nexa-qydr.onrender.com/dashboard.html?profile=ada");
