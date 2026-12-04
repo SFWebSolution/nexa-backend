@@ -571,7 +571,9 @@ async function sendAndCleanup(payload, tokens, targetLabel) {
  */
 app.post("/api/send-notification", requireUser, rateLimitPush, async (req, res) => {
   try {
-    const { targetUid, title, body, icon, data } = req.body;
+    const { targetUid, icon, data } = req.body;
+    // `let`: the follow kind rewrites these with server-authored copy below.
+    let { title, body } = req.body;
     if (!targetUid || !title) {
       return res.status(400).json({ error: "Missing targetUid or title" });
     }
@@ -584,6 +586,16 @@ app.post("/api/send-notification", requireUser, rateLimitPush, async (req, res) 
     if (!allowed.ok) {
       console.warn(`Push refused (${allowed.reason}): ${req.authUid} -> ${targetUid}`);
       return res.status(403).json({ success: false, error: "You cannot notify this user" });
+    }
+
+    // A follow needs no connection, so it is the one kind whose text the
+    // server authors itself. The follow doc proves the sender followed this
+    // person; it must not also become a licence to deliver their own wording.
+    if (String((data || {}).isFollow) === "true") {
+      const senderDoc = await db.collection("users").doc(req.authUid).get().catch(() => null);
+      const senderName = (senderDoc && senderDoc.exists && (senderDoc.data() || {}).displayName) || "Someone";
+      title = "New follower";
+      body = `${senderName} started following you`;
     }
 
     const userDoc = await db.collection("users").doc(targetUid).get();

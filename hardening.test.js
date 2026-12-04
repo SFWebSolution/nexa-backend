@@ -12,7 +12,9 @@ const adminStub = {
         exists: true,
         data: () => name === "connections"
           ? { members: ["alice", "victim"], status: "accepted" }
-          : { fcmTokens: ["dev"] },
+          : name === "users"
+            ? { displayName: "Alice Real", fcmTokens: ["dev"] }
+            : { fcmTokens: ["dev"] },
       }), set: async () => {}, update: async () => {} }),
       where: () => ({ limit: () => ({ get: async () => ({ empty: true, docs: [] }) }) }),
     }),
@@ -35,6 +37,21 @@ setTimeout(async () => {
     body: JSON.stringify({ targetUid: "victim", title: "Nexa Security", body: "Tap to verify", data: { click_action } }),
   }).then(r => r.status);
   const lastAction = () => sent.length ? sent[sent.length - 1].data.click_action : undefined;
+
+  const followPush = (title, body) => fetch(B + "/api/send-notification", {
+    method: "POST", headers: { "Content-Type": "application/json", ...auth },
+    body: JSON.stringify({ targetUid: "victim", title, body, data: { isFollow: true } }),
+  }).then(r => r.status);
+  const lastTitle = () => sent.length ? sent[sent.length - 1].notification?.title || sent[sent.length - 1].data?.title : undefined;
+  const lastBody = () => sent.length ? sent[sent.length - 1].notification?.body || sent[sent.length - 1].data?.body : undefined;
+
+  console.log("\n0) a follow cannot smuggle its own wording");
+  ok("a follow push is accepted when the follow exists", (await followPush("x", "y")) === 200);
+  ok("the title is authored by the server",
+    String(lastTitle()).includes("New follower") || String(lastBody()).includes("started following"),
+    String(lastTitle()) + " / " + String(lastBody()));
+  ok("attacker copy does not reach the recipient",
+    !String(lastBody()).includes("suspended") && !String(lastTitle()).includes("suspended"));
 
   console.log("\n1) a notification tap cannot leave the app");
   ok("an absolute URL is dropped", (await push("https://evil.example/login")) === 200 && lastAction() === "/dashboard.html", String(lastAction()));

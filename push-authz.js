@@ -50,6 +50,23 @@ function pushKind(data) {
   return "";
 }
 
+/* A follow is asymmetric and needs no connection, so it cannot use the
+   connection gate. The follow doc is the proof: the sender really did follow
+   this person. The notification text is built by the server for this kind, so
+   the proof cannot be borrowed to deliver attacker-written copy. */
+async function hasFollow(db, sender, target) {
+  if (!sender || !target || sender === target) return false;
+  try {
+    const snap = await db.collection("follows").doc(`${sender}__${target}`).get();
+    if (!snap.exists) return false;
+    const d = snap.data() || {};
+    return (!d.follower || String(d.follower) === String(sender))
+      && (!d.following || String(d.following) === String(target));
+  } catch (e) {
+    return false;
+  }
+}
+
 async function groupMembership(db, groupId, uid) {
   try {
     const snap = await db.collection("groups").doc(String(groupId)).get();
@@ -118,6 +135,12 @@ async function canNotify(db, senderUid, targetUid, data) {
       : { ok: false, reason: "recipient is not in that group" };
   }
 
+  if (kind === "follow") {
+    return (await hasFollow(db, sender, target))
+      ? { ok: true, reason: "" }
+      : { ok: false, reason: "no follow relationship" };
+  }
+
   if (kind === "story" || kind === "call") {
     return (await hasConnection(db, sender, target))
       ? { ok: true, reason: "" }
@@ -145,6 +168,6 @@ async function canNotify(db, senderUid, targetUid, data) {
 }
 
 module.exports = {
-  canNotify, pushKind, connKey, hasConnection,
+  canNotify, pushKind, connKey, hasConnection, hasFollow,
   groupMembership, isChannelAdminOf, channelParticipant,
 };

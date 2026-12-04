@@ -5,7 +5,8 @@ const { canNotify, pushKind, connKey } = require("./push-authz");
 let pass = 0, fail = 0;
 const ok = (n, c, e) => { if (c) { pass++; console.log("  \u2713 " + n); } else { fail++; console.log("  \u2717 " + n + (e ? " \u2014 " + e : "")); } };
 
-function fakeDb({ connections = [], groups = {}, channels = {} } = {}) {
+function fakeDb({ connections = [], groups = {}, channels = {}, follows = [] } = {}) {
+  const followSet = new Set(follows);
   const connMap = new Map(connections.map(c => [c.id, c]));
   const docRef = (path) => ({
     get: async () => {
@@ -21,6 +22,9 @@ function fakeDb({ connections = [], groups = {}, channels = {} } = {}) {
       if (parts[0] === "channels" && parts.length === 2) {
         const ch = channels[parts[1]];
         return { exists: !!ch, data: () => ch };
+      }
+      if (parts[0] === "follows") {
+        return { exists: followSet.has(parts[1]), data: () => ({}) };
       }
       if (parts[0] === "channels" && parts[2] === "subscribers") {
         const ch = channels[parts[1]];
@@ -54,11 +58,24 @@ const conn = (a, b) => ({ id: connKey(a, b), members: [a, b].sort(), status: "ac
     const db = fakeDb({ connections: [conn("alice", "bob")] });
     ok("connect request", (await canNotify(db, "alice", "bob", { isConnect: true, connectType: "request" })).ok);
     ok("connect accepted", (await canNotify(db, "alice", "bob", { isConnect: true, connectType: "accepted" })).ok);
-    ok("follow", (await canNotify(db, "alice", "bob", { isFollow: true })).ok);
+    // A follow is asymmetric, so it is proven by the follow doc, not by a
+    // connection (covered in 2c).
+    ok("a follow needs the follow doc, not just a connection",
+      (await canNotify(db, "alice", "bob", { isFollow: true })).ok === false);
     ok("story", (await canNotify(db, "alice", "bob", { isStory: true })).ok);
     ok("plain message", (await canNotify(db, "alice", "bob", { chatUid: "alice" })).ok);
     ok("reaction", (await canNotify(db, "alice", "bob", {})).ok);
     ok("pending counts as a connection", (await canNotify(fakeDb({ connections: [{ ...conn("alice", "bob"), status: "pending" }] }), "alice", "bob", {})).ok);
+  }
+
+  console.log("\n2c) following needs no connection, only a real follow");
+  {
+    const db = fakeDb({ follows: ["alice__bob"] });
+    ok("a real follow may notify", (await canNotify(db, "alice", "bob", { isFollow: true })).ok);
+    ok("following someone else grants nothing",
+      (await canNotify(db, "carol", "bob", { isFollow: true })).ok === false);
+    ok("a follow cannot be used to reach a third party",
+      (await canNotify(db, "alice", "carol", { isFollow: true })).ok === false);
   }
 
   console.log("\n3) a connection is not transitive");
