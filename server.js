@@ -2,6 +2,7 @@ require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
 const admin = require("firebase-admin");
+const { rateLimitPush, rateLimitToken } = require("./rate-limit");
 
 const app = express();
 
@@ -169,7 +170,7 @@ app.get("/api/health", (req, res) => {
  * POST /api/save-token
  * Body: { uid, token }
  */
-app.post("/api/save-token", ALLOW_LEGACY_NATIVE_TOKEN ? optionalUser : requireUser, async (req, res) => {
+app.post("/api/save-token", ALLOW_LEGACY_NATIVE_TOKEN ? optionalUser : requireUser, rateLimitToken, async (req, res) => {
   try {
     const { uid, token, ua, platform } = req.body;
     // Authenticated callers may only touch their own account. The legacy path
@@ -245,7 +246,7 @@ app.post("/api/delete-token", requireUser, async (req, res) => {
  * POST /api/test-push  Body: { uid }
  * Lets a single device verify end-to-end delivery without a second account.
  */
-app.post("/api/test-push", requireUser, async (req, res) => {
+app.post("/api/test-push", requireUser, rateLimitToken, async (req, res) => {
   try {
     const { uid } = req.body;
     // Only ever your own devices: this reveals device metadata otherwise.
@@ -322,7 +323,7 @@ app.get("/api/push-diagnostics", requireUser, async (req, res) => {
  * POST /api/send-notification-bulk
  * Body: { targetUids: [], title, body, icon, data }
  */
-app.post("/api/send-notification-bulk", requireUser, async (req, res) => {
+app.post("/api/send-notification-bulk", requireUser, rateLimitPush, async (req, res) => {
   try {
     const { targetUids, title, body, icon, data } = req.body;
     if (!Array.isArray(targetUids) || !targetUids.length || !title) {
@@ -379,6 +380,16 @@ app.post("/api/send-notification-bulk", requireUser, async (req, res) => {
  * `self.registration.showNotification(...)` manually.
  * ──────────────────────────────────────────────────────────────────
  */
+/* Same-origin path only: rejects absolute URLs, protocol-relative `//host`,
+   any scheme (javascript:, data:), and backslashes (which some browsers
+   normalise into a host). Returns "" when the value is not safe. */
+function sanitizeClickAction(value) {
+  const s = String(value == null ? "" : value);
+  if (!s.startsWith("/") || s.startsWith("//")) return "";
+  if (s.includes(":") || /[\s\\]/.test(s)) return "";
+  return s.slice(0, 512);
+}
+
 function buildFCMPayload(title, body, icon, data, tokens) {
   // FCM data values MUST all be strings
   const safeData = {};
@@ -386,6 +397,17 @@ function buildFCMPayload(title, body, icon, data, tokens) {
     Object.entries(data).forEach(([key, val]) => {
       safeData[key] = String(val ?? "");
     });
+  }
+
+  // A notification tap must never leave the app. `click_action` arrives in the
+  // request body and the service worker passes it straight to
+  // clients.openWindow(), so an unchecked value let any signed-in user push a
+  // branded notification to another user that opened an attacker's URL
+  // (credential phishing). Only same-origin paths survive.
+  if (safeData.click_action !== undefined) {
+    const action = sanitizeClickAction(safeData.click_action);
+    if (action) safeData.click_action = action;
+    else delete safeData.click_action;
   }
 
   const notifTitle = title || "Nexa Messenger";
@@ -526,7 +548,7 @@ async function sendAndCleanup(payload, tokens, targetLabel) {
  * POST /api/send-notification
  * Body: { targetUid, title, body, icon, data }
  */
-app.post("/api/send-notification", requireUser, async (req, res) => {
+app.post("/api/send-notification", requireUser, rateLimitPush, async (req, res) => {
   try {
     const { targetUid, title, body, icon, data } = req.body;
     if (!targetUid || !title) {
