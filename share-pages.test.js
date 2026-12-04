@@ -118,8 +118,8 @@ function eq(name, actual, expected) {
     /data-scheme="nexa:\/\/nexa-qydr\.onrender\.com\/dashboard\.html/.test(btn), btn);
   ok("button carries the plain target for the final fallback",
     /data-target="https:\/\/nexa-qydr\.onrender\.com\/dashboard\.html/.test(btn), btn);
-  ok("the browser escape hatch is still offered", /Continue in browser/.test(grpCard));
-  ok("the old 'Go to Nexa' label is gone", !/>Go to Nexa</.test(grpCard));
+  ok("the site escape hatch is still offered", />Go to Nexa</.test(grpCard));
+  ok("the site button points at the app host", /<a class="g" href="https:\/\/nexa-qydr\.onrender\.com\/dashboard\.html"/.test(grpCard));
 
   const intent = androidIntentUrl("https://nexa-qydr.onrender.com/watch.html?v=abc", "https://nexa-qydr.onrender.com/watch.html?v=abc");
   ok("androidIntentUrl keeps the query string", /intent:\/\/nexa-qydr\.onrender\.com\/watch\.html\?v=abc#Intent;/.test(intent), intent);

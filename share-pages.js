@@ -446,7 +446,7 @@ function shareHtml(kind, id, entity, selfOrigin) {
   <div class="s">${esc(desc)}</div>
   <a class="b" id="nxOpen" href="${esc(appHref)}" data-target="${esc(entity.deepLink)}"
      data-scheme="${esc(schemeHref)}">Open in Nexa</a>
-  <a class="g" href="${esc(open)}">Continue in browser</a>
+  <a class="g" href="${esc(open)}">Go to Nexa</a>
   <div class="h">Opens the Nexa app if you have it — otherwise continues in your browser.</div>
 </div>
 <script>
