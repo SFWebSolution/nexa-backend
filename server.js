@@ -716,6 +716,106 @@ app.post("/api/send-notification", requireUser, rateLimitPush, async (req, res) 
 });
 
 
+/* ── Admin account bootstrap ────────────────────────────────────────────────
+   The admin panel used to require an account that had to be created by hand in
+   the Firebase console — an impossible first step for someone who has never
+   touched the project. admin.html now offers "Create admin account" instead.
+
+   WHY THIS IS SERVER-SIDE: the browser cannot do it. Signing up a NEW email
+   through the client SDK requires Email/Password to be enabled for public
+   sign-up, which would let anyone mint accounts on this project, and the Admin
+   SDK key must never be shipped to a browser. The server holds the credential,
+   so the browser only ever asks "create this account" and never touches it.
+
+   WHY IT IS SAFE TO EXPOSE: creating the admin account requires the ADMIN_SECRET
+   env var, which exists only on the server and in the operator's head — exactly
+   the same bar as the other admin routes. Without it the route is a 403. It is
+   also one-shot: once the account exists the route refuses, so it cannot be used
+   to reset the password or take over later.
+
+   It deliberately does NOT require a Bearer token: by definition the caller has
+   no account yet. That is why it is the ONLY admin route without
+   requireAdminSecret, and why it must stay limited to account CREATION. */
+
+async function adminAccountExists() {
+  try {
+    await admin.auth().getUserByEmail(ADMIN_EMAIL);
+    return true;
+  } catch (err) {
+    if (err && err.code === "auth/user-not-found") return false;
+    // A network/credential failure must never read as "no account yet" — that
+    // would let the bootstrap run against an existing install.
+    throw err;
+  }
+}
+
+/**
+ * Admin: is the admin account set up yet?
+ * GET /api/admin/account-status
+ * Public by design: it leaks only whether the single, publicly-known admin
+ * email exists, which admin.html already prints in the login form.
+ */
+app.get("/api/admin/account-status", async (req, res) => {
+  try {
+    const exists = await adminAccountExists();
+    return res.json({ success: true, exists: exists });
+  } catch (err) {
+    console.error("account-status failed:", err.message);
+    return res.status(500).json({ success: false, error: "Unable to check account status" });
+  }
+});
+
+/**
+ * Admin: create the admin account (one time only)
+ * POST /api/admin/create-account
+ * Body: { email, password, secret }
+ */
+app.post("/api/admin/create-account", rateLimitAdmin, async (req, res) => {
+  try {
+    const configured = process.env.ADMIN_SECRET;
+    if (!configured) {
+      return res.status(500).json({ success: false, error: "ADMIN_SECRET not configured on server" });
+    }
+    const { email, password, secret } = req.body || {};
+    if (!safeEqual(secret, configured)) {
+      console.warn("Admin account creation rejected: bad secret");
+      return res.status(403).json({ success: false, error: "Forbidden" });
+    }
+    if (String(email || "").trim().toLowerCase() !== ADMIN_EMAIL) {
+      return res.status(400).json({
+        success: false,
+        error: "This panel only creates " + ADMIN_EMAIL
+      });
+    }
+    if (typeof password !== "string" || password.length < 8) {
+      return res.status(400).json({ success: false, error: "Password must be at least 8 characters" });
+    }
+
+    // One-shot: refuse if it already exists, whatever the caller sends.
+    if (await adminAccountExists()) {
+      return res.status(409).json({
+        success: false,
+        error: "Admin account already exists — sign in instead"
+      });
+    }
+
+    const user = await admin.auth().createUser({
+      email: ADMIN_EMAIL,
+      password: password,
+      emailVerified: true,
+      displayName: "Nexa Admin"
+    });
+    console.log("Admin account created:", user.uid);
+    return res.json({ success: true, uid: user.uid });
+  } catch (err) {
+    if (err && err.code === "auth/email-already-exists") {
+      return res.status(409).json({ success: false, error: "Admin account already exists — sign in instead" });
+    }
+    console.error("create-account failed:", err.message);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 /**
  * Admin: Edit User Profile
  * POST /api/admin/edit-user

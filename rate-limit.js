@@ -57,4 +57,11 @@ function rateLimitAdmin(req, res, next) {
   next();
 }
 
-module.exports = { rateLimitPush, rateLimitToken, rateLimitAdmin, take, WINDOW_MS };
+// Test-only escape hatch: clears every bucket so a suite can exercise a route
+// after deliberately exhausting the budget elsewhere.
+function __resetForTests() {
+  if (process.env.NODE_ENV === "production") return;
+  hits.clear();
+}
+
+module.exports = { rateLimitPush, rateLimitToken, rateLimitAdmin, take, WINDOW_MS, __resetForTests };
