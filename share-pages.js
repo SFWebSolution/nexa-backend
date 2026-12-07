@@ -110,7 +110,10 @@ async function fetchImage(url) {
  * display name used to run straight off the right edge).
  */
 function wrapLines(text, maxWidth, fontSize, weight, maxLines) {
-  const perChar = fontSize * (weight >= 700 ? 0.58 : 0.54);
+  /* Measured: an 800-weight line at 62px renders ~0.63em per char, so a 0.58
+     estimate let long headlines spill past the card margins. Bias high — a
+     slightly early wrap is invisible, an overflow is not. */
+  const perChar = fontSize * (weight >= 700 ? 0.66 : 0.58);
   const maxChars = Math.max(8, Math.floor(maxWidth / perChar));
   const words = String(text == null ? "" : text).split(/\s+/).filter(Boolean);
   const lines = [];
@@ -306,7 +309,7 @@ async function resolveEntity(kind, id) {
     const subs = c.subscribersCount || (c.subscriberUids || []).length || 0;
     return {
       title: c.name || "Nexa channel",
-      subtitle: c.description || `${subs} subscriber${subs === 1 ? "" : "s"}`,
+      subtitle: c.description || `${fmtCount(subs)} subscriber${subs === 1 ? "" : "s"}`,
       imageUrl: c.avatarUrl || c.iconUrl || "",
       badge: "Channel",
       deepLink: `${APP_ORIGIN}/dashboard.html?joinChannel=${encodeURIComponent(c.inviteCode || d.id)}`,
@@ -377,7 +380,7 @@ async function resolveEntity(kind, id) {
     const subtitleBits = [];
     if (artMeta) subtitleBits.push(artMeta);
     subtitleBits.push(
-      subs ? `${subs} subscriber${subs === 1 ? "" : "s"}` : "Nexa channel"
+      subs ? `${fmtCount(subs)} subscriber${subs === 1 ? "" : "s"}` : "Nexa channel"
     );
     return {
       title: clip(headline, 90),
@@ -385,11 +388,23 @@ async function resolveEntity(kind, id) {
       imageUrl: postArtUrl(p, artKind),
       badge: "Post",
       channelName: c.name || "Nexa channel",
+      channelHandle: c.handle || "",
+      channelAvatar: c.avatarUrl || "",
+      subscriberCount: subs,
       headline,
       artKind,
       artUrl: postArtUrl(p, artKind),
       artMeta,
       pollOptions: p.pollOptions || null,
+      // The card renders from the post doc itself (caption, duration, file size,
+      // engagement, author), so it needs the raw record rather than only the
+      // handful of fields the og: tags use.
+      raw: p,
+      authorName: p.authorName || "",
+      createdAt: postTsMs(p.createdAt),
+      duration: Number(p.duration) || 0,
+      fileName: p.fileName || "",
+      fileSize: Number(p.fileSize) || 0,
       seed: `${channelId}:${postId}`,
       deepLink: `${APP_ORIGIN}/dashboard.html?post=${encodeURIComponent(channelId + "_" + postId)}`,
     };
@@ -398,13 +413,78 @@ async function resolveEntity(kind, id) {
   return null;
 }
 
+// ── channel post helpers (used by the resolver AND the card) ───────────────
 // ── channel post cards ─────────────────────────────────────────────────────
 /* A post card is deliberately NOT the same shape as a profile/channel/video
    card. Those are entities, and "square avatar above a name" reads correctly
-   for an entity. A post is a piece of CONTENT, so the content is the hero: a
-   wide art strip, the post's own words set large, and the channel reduced to a
-   chip in the corner. That is what makes a shared post look like a post. */
-const POST_ART = { x: 130, y: 176, w: 940, h: 470 };
+   for an entity. A post is a piece of CONTENT, so the content is the hero and
+   the channel becomes the byline.
+
+   The card is built to answer three questions at a glance in a chat list,
+   before anyone taps:
+     what is this?        -> the media, or the post's own words, set large
+     who posted it?       -> channel avatar + name + handle
+     is it worth opening? -> when, plus views / comments / reactions
+   That is what a real social card carries, and what makes a shared post read
+   as a post rather than a faceless "follow this channel" tile. */
+const POST_PAD = 100;
+const POST_W = CARD_SIZE - POST_PAD * 2;   // 1000
+const POST_ART_Y = 214;
+const POST_ART_H = 560;
+const POST_CHIP = 92;                      // channel avatar size
+const POST_META_Y = 1074;
+
+/** createdAt may be a number, a Firestore Timestamp, or a {seconds} shape. */
+function postTsMs(v) {
+  if (v == null) return 0;
+  if (typeof v === "number") return v;
+  if (typeof v.toMillis === "function") return v.toMillis();
+  if (typeof v.seconds === "number") return v.seconds * 1000;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function postAgo(ts) {
+  const ms = postTsMs(ts);
+  if (!ms) return "";
+  const diff = Date.now() - ms;
+  if (diff < 0) return "just now";
+  const mins = Math.floor(diff / 60000);
+  if (mins < 1) return "just now";
+  if (mins < 60) return mins + "m ago";
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return hrs + "h ago";
+  const days = Math.floor(hrs / 24);
+  if (days < 7) return days + "d ago";
+  const weeks = Math.floor(days / 7);
+  if (weeks < 5) return weeks + "w ago";
+  return Math.floor(days / 30) + "mo ago";
+}
+
+function fmtCount(n) {
+  const v = Number(n) || 0;
+  if (v < 1000) return String(v);
+  // One decimal keeps 12,480 readable as 12.5K; only past 100K does the extra
+  // digit stop being useful.
+  if (v < 100000) return (v / 1000).toFixed(1).replace(/\.0$/, "") + "K";
+  if (v < 1000000) return Math.round(v / 1000) + "K";
+  return (v / 1000000).toFixed(1).replace(/\.0$/, "") + "M";
+}
+
+function fmtBytes(n) {
+  const v = Number(n) || 0;
+  if (!v) return "";
+  if (v < 1024) return v + " B";
+  if (v < 1024 * 1024) return Math.round(v / 1024) + " KB";
+  return (v / (1024 * 1024)).toFixed(1).replace(/\.0$/, "") + " MB";
+}
+
+function fmtClock(ms) {
+  const total = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return m + ":" + String(s).padStart(2, "0");
+}
 
 /** Cloudinary renders a poster frame for a video; mirror the app's own rule. */
 function cloudThumbFor(url) {
@@ -423,10 +503,17 @@ function postArtKind(p) {
   return "text";
 }
 
+/* A media post stores the author's caption in `caption` (the media composer
+   writes it there, the same field 1:1 and group messages use); a text post
+   stores it in `text`. Reading only `text` is why a shared photo arrived with
+   no words on it at all. */
+function postCaption(p) {
+  return String(p.caption || p.text || "").trim();
+}
+
 function postHeadline(p) {
-  if (p.type === "poll" && p.pollQuestion) return String(p.pollQuestion);
-  const t = String(p.text || "").trim();
-  return t || "Post on Nexa";
+  if (p.type === "poll" && p.pollQuestion) return String(p.pollQuestion).trim();
+  return postCaption(p) || "Post on Nexa";
 }
 
 function postOptionCount(p) {
@@ -440,196 +527,473 @@ function postArtUrl(p, kind) {
   return "";
 }
 
+function postEngagement(p) {
+  let reactions = 0;
+  const r = p.reactions || {};
+  for (const k of Object.keys(r)) {
+    const v = r[k];
+    reactions += Array.isArray(v) ? v.length : (typeof v === "number" ? v : 0);
+  }
+  const views = Array.isArray(p.viewsUids) && p.viewsUids.length
+    ? p.viewsUids.length
+    : (Number(p.viewsCount) || 0);
+  return { views, comments: Number(p.commentsCount) || 0, reactions };
+}
+
 function postArtMeta(p, kind) {
   if (kind === "poll") {
     const n = postOptionCount(p);
-    return n ? n + " option" + (n === 1 ? "" : "s") : "Poll";
+    const votes = Object.keys(p.pollOptions || {}).reduce(
+      (a, k) => a + ((p.pollOptions[k] || {}).voters || []).length, 0);
+    const bits = [n ? n + " option" + (n === 1 ? "" : "s") : "Poll"];
+    if (votes) bits.push(fmtCount(votes) + " vote" + (votes === 1 ? "" : "s"));
+    return bits.join(" · ");
   }
   if (kind === "voice") {
     const ms = Number(p.duration || 0);
+    if (!(ms > 0)) return "Voice note";
+    // Prose, not a timecode: this string lands in the og:description.
     const secs = Math.max(1, Math.round(ms / 1000));
-    return (Math.floor(secs / 60) ? Math.floor(secs / 60) + "m " : "") + (secs % 60) + "s voice note";
+    const mins = Math.floor(secs / 60);
+    return (mins ? mins + "m " : "") + (secs % 60) + "s voice note";
   }
   if (kind === "file") return String(p.fileName || "Attachment");
-  if (kind === "video") return "Video";
+  if (kind === "video") {
+    const ms = Number(p.duration || 0);
+    return ms > 0 ? "Video · " + fmtClock(ms) : "Video";
+  }
   return "";
 }
 
 function postBgSvg(accent) {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_SIZE}" height="${CARD_SIZE}">
     <defs>
-      <linearGradient id="pbg" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="#0b1220"/>
-        <stop offset="58%" stop-color="#070c16"/>
+      <linearGradient id="pbg" x1="0" y1="0" x2="0.35" y2="1">
+        <stop offset="0%" stop-color="#0d1526"/>
+        <stop offset="52%" stop-color="#080e1a"/>
         <stop offset="100%" stop-color="#04070e"/>
       </linearGradient>
-      <radialGradient id="pglow" cx="50%" cy="22%" r="58%">
-        <stop offset="0%" stop-color="${accent}" stop-opacity="0.34"/>
+      <radialGradient id="pglow" cx="26%" cy="8%" r="62%">
+        <stop offset="0%" stop-color="${accent}" stop-opacity="0.30"/>
+        <stop offset="100%" stop-color="${accent}" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="pglow2" cx="88%" cy="96%" r="52%">
+        <stop offset="0%" stop-color="${accent}" stop-opacity="0.16"/>
         <stop offset="100%" stop-color="${accent}" stop-opacity="0"/>
       </radialGradient>
     </defs>
     <rect width="${CARD_SIZE}" height="${CARD_SIZE}" fill="url(#pbg)"/>
     <rect width="${CARD_SIZE}" height="${CARD_SIZE}" fill="url(#pglow)"/>
-    <text x="600" y="1128" text-anchor="middle" font-family="sans-serif"
-          font-size="30" font-weight="700" fill="#ffffff" fill-opacity="0.34"
-          letter-spacing="4">NEXA</text>
+    <rect width="${CARD_SIZE}" height="${CARD_SIZE}" fill="url(#pglow2)"/>
   </svg>`;
 }
 
-function postHeaderSvg(channelName, accent) {
-  const name = clip(channelName, 34);
+/** Placeholder tile under the channel avatar, used when no avatar loads. */
+function postChipSvg(entity, accent) {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_SIZE}" height="${CARD_SIZE}">
-    <circle cx="104" cy="104" r="26" fill="${accent}" fill-opacity="0.9"/>
-    <text x="146" y="116" font-family="sans-serif" font-size="34" font-weight="700"
-          fill="#e8eefb">${esc(name)}</text>
-    <text x="1070" y="114" text-anchor="end" font-family="sans-serif" font-size="24"
-          font-weight="700" fill="${accent}" letter-spacing="3">CHANNEL POST</text>
+    <rect x="${POST_PAD}" y="84" width="${POST_CHIP}" height="${POST_CHIP}" rx="26"
+          fill="${accent}" fill-opacity="0.22" stroke="${accent}" stroke-opacity="0.5" stroke-width="2"/>
+    <text x="${POST_PAD + POST_CHIP / 2}" y="${84 + POST_CHIP / 2 + 20}" text-anchor="middle"
+          font-family="sans-serif" font-size="44" font-weight="800"
+          fill="#ffffff">${esc(initials(entity.channelName || "N"))}</text>
   </svg>`;
 }
 
-function postPlaySvg() {
-  const cx = POST_ART.x + POST_ART.w / 2;
-  const cy = POST_ART.y + POST_ART.h / 2;
+function postHeaderSvg(entity, accent) {
+  const name = clip(entity.channelName || "Nexa channel", 26);
+  const subs = Number(entity.subscriberCount) || 0;
+  const handle = entity.channelHandle ? String(entity.channelHandle) : "";
+  const byBits = [];
+  if (handle) byBits.push(handle.charAt(0) === "@" ? handle : "@" + handle);
+  byBits.push(subs ? fmtCount(subs) + " subscriber" + (subs === 1 ? "" : "s") : "Nexa channel");
+  const byline = byBits.join("  ·  ");
+
+  // Verified tick sits just after the name; estimate the name width so the two
+  // never collide (SVG has no text metrics without extra deps).
+  const nameW = Math.min(name.length, 26) * 40 * 0.58;
+  const tickX = POST_PAD + POST_CHIP + 24 + nameW + 22;
+
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_SIZE}" height="${CARD_SIZE}">
-    <circle cx="${cx}" cy="${cy}" r="72" fill="#000000" fill-opacity="0.42"/>
-    <circle cx="${cx}" cy="${cy}" r="72" fill="none" stroke="#ffffff" stroke-opacity="0.55" stroke-width="3"/>
-    <path d="M ${cx - 22} ${cy - 34} L ${cx + 38} ${cy} L ${cx - 22} ${cy + 34} Z" fill="#ffffff"/>
+    <text x="${POST_PAD + POST_CHIP + 24}" y="130" font-family="sans-serif"
+          font-size="40" font-weight="800" fill="#f2f6fd">${esc(name)}</text>
+    <circle cx="${tickX}" cy="116" r="15" fill="${accent}"/>
+    <path d="M ${tickX - 6} 116 L ${tickX - 1.5} 121 L ${tickX + 7} 110"
+          fill="none" stroke="#ffffff" stroke-width="3.4"
+          stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="${POST_PAD + POST_CHIP + 24}" y="172" font-family="sans-serif"
+          font-size="25" font-weight="600" fill="#8ea2c1">${esc(clip(byline, 52))}</text>
+    <rect x="${CARD_SIZE - POST_PAD - 208}" y="92" width="208" height="50" rx="25"
+          fill="${accent}" fill-opacity="0.14" stroke="${accent}" stroke-opacity="0.42" stroke-width="2"/>
+    <text x="${CARD_SIZE - POST_PAD - 104}" y="126" text-anchor="middle"
+          font-family="sans-serif" font-size="20" font-weight="800"
+          fill="${accent}" letter-spacing="2.4">CHANNEL POST</text>
   </svg>`;
 }
 
-/** Poll / voice / file get a drawn panel instead of a photo. */
-function postPanelSvg(kind, entity, accent) {
-  const { x, y, w, h } = POST_ART;
-  const inner = `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="48"
-        fill="${accent}" fill-opacity="0.10" stroke="${accent}" stroke-opacity="0.38" stroke-width="2"/>`;
-  if (kind === "poll") {
-    const opts = Object.keys(entity.pollOptions || {}).slice(0, 4);
-    const rows = opts.map((k, i) => {
-      const oy = y + 150 + i * 74;
-      return `<rect x="${x + 74}" y="${oy}" width="${w - 148}" height="52" rx="26"
-              fill="${accent}" fill-opacity="${0.30 - i * 0.05}"/>
-              <text x="${x + 104}" y="${oy + 36}" font-family="sans-serif" font-size="28"
-              font-weight="600" fill="#eef3fc">${esc(clip((entity.pollOptions[k] || {}).text || "", 40))}</text>`;
-    }).join("");
-    return `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_SIZE}" height="${CARD_SIZE}">
-      ${inner}
-      <text x="${x + 74}" y="${y + 96}" font-family="sans-serif" font-size="26"
-            font-weight="700" fill="${accent}" letter-spacing="3">POLL</text>
-      ${rows}
-    </svg>`;
-  }
-  if (kind === "voice") {
-    const bars = [];
-    let seed = 0;
-    for (const ch of String(entity.seed || "v")) seed = (seed * 31 + ch.charCodeAt(0)) >>> 0;
-    const n = 26;
-    for (let i = 0; i < n; i++) {
-      seed = (seed * 1103515245 + 12345) >>> 0;
-      const bh = 40 + (seed % 190);
-      bars.push(`<rect x="${x + 90 + i * 30}" y="${y + h / 2 - bh / 2}" width="12"
-                 height="${bh}" rx="6" fill="${accent}" fill-opacity="0.85"/>`);
-    }
-    return `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_SIZE}" height="${CARD_SIZE}">
-      ${inner}${bars.join("")}
-      <text x="${x + w / 2}" y="${y + h - 54}" text-anchor="middle" font-family="sans-serif"
-            font-size="28" font-weight="600" fill="#c9d8ee">${esc(entity.artMeta || "Voice note")}</text>
-    </svg>`;
-  }
-  // file
-  const cx = x + w / 2;
+function postPlaySvg(accent) {
+  const cx = POST_PAD + POST_W / 2;
+  const cy = POST_ART_Y + POST_ART_H / 2;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_SIZE}" height="${CARD_SIZE}">
+    <circle cx="${cx}" cy="${cy}" r="78" fill="#000000" fill-opacity="0.34"/>
+    <circle cx="${cx}" cy="${cy}" r="78" fill="${accent}" fill-opacity="0.55"/>
+    <circle cx="${cx}" cy="${cy}" r="78" fill="none" stroke="#ffffff" stroke-opacity="0.62" stroke-width="3"/>
+    <path d="M ${cx - 20} ${cy - 34} L ${cx + 36} ${cy} L ${cx - 20} ${cy + 34} Z" fill="#ffffff"/>
+  </svg>`;
+}
+
+/** Duration pill riding the bottom-right of a video's art. */
+function postDurationSvg(ms) {
+  if (!(Number(ms) > 0)) return "";
+  const label = fmtClock(ms);
+  const w = 34 + label.length * 19;
+  const x = POST_PAD + POST_W - 28 - w;
+  const y = POST_ART_Y + POST_ART_H - 28 - 52;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_SIZE}" height="${CARD_SIZE}">
+    <rect x="${x}" y="${y}" width="${w}" height="52" rx="16" fill="#000000" fill-opacity="0.62"/>
+    <text x="${x + w / 2}" y="${y + 35}" text-anchor="middle" font-family="sans-serif"
+          font-size="26" font-weight="700" fill="#ffffff">${esc(label)}</text>
+  </svg>`;
+}
+
+/** A rounded frame at an explicit y/height, for panels that size to content. */
+function postFrameAt(accent, y, h) {
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_SIZE}" height="${CARD_SIZE}">
+    <rect x="${POST_PAD}" y="${y}" width="${POST_W}" height="${h}" rx="40"
+          fill="${accent}" fill-opacity="0.07"
+          stroke="${accent}" stroke-opacity="0.32" stroke-width="2"/>
+  </svg>`;
+}
+
+function postArtFrameSvg(accent, hasImage) {
+  const inner = hasImage
+    ? ""
+    : `<rect x="${POST_PAD}" y="${POST_ART_Y}" width="${POST_W}" height="${POST_ART_H}" rx="40"
+             fill="${accent}" fill-opacity="0.09"/>`;
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_SIZE}" height="${CARD_SIZE}">
     ${inner}
-    <rect x="${cx - 62}" y="${y + 92}" width="124" height="150" rx="16"
-          fill="${accent}" fill-opacity="0.85"/>
-    <path d="M ${cx + 16} ${y + 92} L ${cx + 62} ${y + 138} L ${cx + 62} ${y + 92} Z"
-          fill="#0a1020" fill-opacity="0.35"/>
-    <text x="${cx}" y="${y + h - 66}" text-anchor="middle" font-family="sans-serif"
-          font-size="28" font-weight="600" fill="#c9d8ee">${esc(clip(entity.artMeta || "Attachment", 46))}</text>
+    <rect x="${POST_PAD}" y="${POST_ART_Y}" width="${POST_W}" height="${POST_ART_H}" rx="40"
+          fill="none" stroke="${accent}" stroke-opacity="${hasImage ? 0.30 : 0.34}" stroke-width="2"/>
   </svg>`;
 }
 
-function postTextSvg(headline, channelName, accent, hasArt) {
-  const SAFE_W = 940;
-  let size = 66;
-  if (headline.length > 40) size = 56;
-  if (headline.length > 70) size = 46;
-  if (headline.length > 100) size = 40;
-  const lines = wrapLines(headline, SAFE_W, size, 800, hasArt ? 3 : 4);
-
-  /* With art the headline sits under the art strip. Without art it is the whole
-     card, so centre the text block vertically instead of pinning it high and
-     leaving half the canvas empty. */
-  const blockH = (lines.length - 1) * (size + 10) + size + 62;
-  let ty = hasArt ? 736 : Math.round(610 - blockH / 2 + size);
-
-  const quote = hasArt
-    ? ""
-    : `<text x="600" y="${Math.round(ty - size * 1.35)}" text-anchor="middle"
-             font-family="Georgia,serif" font-size="200"
-             fill="${accent}" fill-opacity="0.4">&#8220;</text>`;
-
-  const body = lines.map((line, i) => `<text x="600" y="${ty + i * (size + 10)}"
-      text-anchor="middle" font-family="sans-serif" font-size="${size}"
-      font-weight="800" fill="#ffffff">${esc(line)}</text>`).join("");
-
-  const metaY = ty + (lines.length - 1) * (size + 10) + 62;
+/** Poll gets a drawn ballot: real bars, real vote shares when anyone voted. */
+function postPollPanelSvg(entity, accent, y0) {
+  const opts = Object.keys(entity.pollOptions || {}).slice(0, 4)
+    .map((k) => entity.pollOptions[k] || {});
+  const counts = opts.map((o) => ((o.voters || []).length));
+  const total = counts.reduce((a, b) => a + b, 0);
+  const rowH = 84;
+  const gap = 22;
+  const rows = opts.map((o, i) => {
+    const oy = y0 + 66 + i * (rowH + gap);
+    // With votes the bar is the share; before anyone votes, full-width rails
+    // keep the options reading as a ballot rather than empty lines.
+    const frac = total ? counts[i] / total : 1;
+    const barW = Math.max(60, Math.round((POST_W - 88) * frac));
+    const pct = total ? Math.round((counts[i] / total) * 100) + "%" : "";
+    return `<rect x="${POST_PAD + 44}" y="${oy}" width="${POST_W - 88}" height="${rowH}" rx="26"
+                 fill="#ffffff" fill-opacity="0.05"/>
+            <rect x="${POST_PAD + 44}" y="${oy}" width="${barW}" height="${rowH}" rx="26"
+                 fill="${accent}" fill-opacity="${0.62 - i * 0.09}"/>
+            <text x="${POST_PAD + 78}" y="${oy + 54}" font-family="sans-serif"
+                 font-size="30" font-weight="700" fill="#ffffff">${esc(clip(o.text || "", 30))}</text>
+            ${pct ? `<text x="${POST_PAD + POST_W - 78}" y="${oy + 54}" text-anchor="end"
+                 font-family="sans-serif" font-size="28" font-weight="800"
+                 fill="#dbe6f7">${esc(pct)}</text>` : ""}`;
+  }).join("");
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_SIZE}" height="${CARD_SIZE}">
-    ${quote}${body}
-    <text x="600" y="${metaY}" text-anchor="middle" font-family="sans-serif"
-          font-size="32" font-weight="600" fill="#9fb0c8">${esc(clip(channelName, 52))}</text>
+    <text x="${POST_PAD + 44}" y="${y0 + 30}" font-family="sans-serif"
+          font-size="23" font-weight="800" fill="${accent}" letter-spacing="3">POLL</text>
+    ${rows}
+  </svg>`;
+}
+
+/** Height the poll ballot needs for its option count. */
+function postPollHeight(entity) {
+  const n = Math.min(4, Math.max(1, Object.keys(entity.pollOptions || {}).length));
+  return 66 + n * 84 + (n - 1) * 22 + 30;
+}
+
+function postVoicePanelSvg(entity, accent, y0, h) {
+  const midY = y0 + h / 2;
+  let seed = 0;
+  for (const ch of String(entity.seed || "v")) seed = (seed * 31 + ch.charCodeAt(0)) >>> 0;
+  const bars = [];
+  const n = 40;
+  const step = (POST_W - 200) / n;
+  for (let i = 0; i < n; i++) {
+    seed = (seed * 1103515245 + 12345) >>> 0;
+    const bh = 40 + (seed % 150);
+    const played = i < n * 0.34;
+    bars.push(`<rect x="${Math.round(POST_PAD + 120 + i * step)}" y="${Math.round(midY - bh / 2)}"
+      width="9" height="${bh}" rx="4.5" fill="${played ? accent : "#ffffff"}"
+      fill-opacity="${played ? 0.95 : 0.22}"/>`);
+  }
+  const ms = Number(entity.duration || 0);
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_SIZE}" height="${CARD_SIZE}">
+    <text x="${POST_PAD + 56}" y="${y0 + 44}" font-family="sans-serif"
+          font-size="22" font-weight="800" fill="${accent}" letter-spacing="3">VOICE NOTE</text>
+    <circle cx="${POST_PAD + 90}" cy="${midY}" r="32" fill="${accent}"/>
+    <path d="M ${POST_PAD + 82} ${midY - 14} L ${POST_PAD + 103} ${midY}
+             L ${POST_PAD + 82} ${midY + 14} Z" fill="#ffffff"/>
+    ${bars.join("")}
+    <text x="${POST_PAD + POST_W - 56}" y="${midY + 10}" text-anchor="end"
+          font-family="sans-serif" font-size="27" font-weight="700"
+          fill="#dbe6f7">${esc(ms > 0 ? fmtClock(ms) : "Voice note")}</text>
+  </svg>`;
+}
+
+function postFilePanelSvg(entity, accent, y0, h) {
+  const name = clip(entity.fileName || "Attachment", 38);
+  const size = fmtBytes(entity.fileSize);
+  const ext = (String(entity.fileName || "").split(".").pop() || "").toUpperCase().slice(0, 5);
+  const cardH = h - 72;
+  const cardY = y0 + 36;
+  const iconY = cardY + cardH / 2 - 54;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_SIZE}" height="${CARD_SIZE}">
+    <text x="${POST_PAD + 56}" y="${y0 + 44}" font-family="sans-serif"
+          font-size="22" font-weight="800" fill="${accent}" letter-spacing="3">DOCUMENT</text>
+    <rect x="${POST_PAD + 56}" y="${cardY}" width="${POST_W - 112}" height="${cardH}" rx="26"
+          fill="#ffffff" fill-opacity="0.055"/>
+    <rect x="${POST_PAD + 92}" y="${iconY}" width="108" height="108" rx="20"
+          fill="${accent}" fill-opacity="0.24"/>
+    <path d="M ${POST_PAD + 146} ${iconY + 20} L ${POST_PAD + 176} ${iconY + 50}
+             L ${POST_PAD + 176} ${iconY + 88} L ${POST_PAD + 116} ${iconY + 88}
+             L ${POST_PAD + 116} ${iconY + 20} Z" fill="${accent}" fill-opacity="0.95"/>
+    <path d="M ${POST_PAD + 146} ${iconY + 20} L ${POST_PAD + 176} ${iconY + 50}
+             L ${POST_PAD + 146} ${iconY + 50} Z" fill="#0a1020" fill-opacity="0.45"/>
+    <text x="${POST_PAD + 228}" y="${iconY + 44}" font-family="sans-serif"
+          font-size="30" font-weight="700" fill="#f2f6fd">${esc(name)}</text>
+    <text x="${POST_PAD + 228}" y="${iconY + 86}" font-family="sans-serif"
+          font-size="24" font-weight="600" fill="#8ea2c1">${esc([ext, size].filter(Boolean).join("  ·  ") || "Document")}</text>
+    <text x="${POST_PAD + POST_W - 92}" y="${iconY + 66}" text-anchor="end"
+          font-family="sans-serif" font-size="23" font-weight="800"
+          fill="${accent}">DOWNLOAD</text>
+  </svg>`;
+}
+
+/** The post's own words. Centred for a text-only post (it is the whole card),
+    left-aligned under art (it is a caption).
+
+    Layout and rendering are separate so the caller can measure the block and
+    then place it — picking a y AFTER knowing the height, rather than patching
+    coordinates back into generated markup. */
+function postCaptionLayout(text, opts) {
+  const { width, align, maxLines, big } = opts;
+  const body = clip(text || "", 240);
+  let size = big ? 62 : 46;
+  if (big) {
+    // Scale to the amount of text so a one-liner is a statement, not a speck,
+    // and a paragraph still fits. Thresholds are in characters.
+    if (body.length <= 22) size = 118;
+    else if (body.length <= 40) size = 96;
+    else if (body.length <= 70) size = 82;
+    else if (body.length <= 110) size = 68;
+    else if (body.length <= 160) size = 56;
+    else size = 46;
+  } else {
+    if (body.length > 46) size = 42;
+    if (body.length > 90) size = 37;
+    if (body.length > 150) size = 33;
+  }
+  const lines = wrapLines(body, width, size, 800, maxLines);
+  const lh = Math.round(size * 1.28);
+  return { lines, size, lh, align, width, height: (lines.length - 1) * lh + size };
+}
+
+function postCaptionSvg(layout, left, top) {
+  const { lines, size, lh, align, width } = layout;
+  const anchor = align === "centre" ? "middle" : "start";
+  const x = align === "centre" ? left + width / 2 : left;
+  const out = lines.map((line, i) =>
+    `<text x="${x}" y="${top + i * lh}" text-anchor="${anchor}" font-family="sans-serif"
+           font-size="${size}" font-weight="800" fill="#ffffff">${esc(line)}</text>`).join("");
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_SIZE}" height="${CARD_SIZE}">${out}</svg>`;
+}
+
+/** Byline + engagement strip: when, views, comments, reactions. */
+function postMetaSvg(entity, accent) {
+  const eng = postEngagement(entity.raw || {});
+  const ago = postAgo(entity.createdAt);
+  const author = clip(entity.authorName || "", 24);
+  const bits = [];
+  if (author) bits.push("by " + author);
+  if (ago) bits.push(ago);
+  const left = bits.join("  ·  ");
+
+  const stats = [];
+  if (eng.views) stats.push("👁 " + fmtCount(eng.views));
+  if (eng.comments) stats.push("💬 " + fmtCount(eng.comments));
+  if (eng.reactions) stats.push("❤ " + fmtCount(eng.reactions));
+  const right = stats.join("    ");
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_SIZE}" height="${CARD_SIZE}">
+    <line x1="${POST_PAD}" y1="${POST_META_Y - 46}" x2="${CARD_SIZE - POST_PAD}" y2="${POST_META_Y - 46}"
+          stroke="#ffffff" stroke-opacity="0.10" stroke-width="2"/>
+    <text x="${POST_PAD}" y="${POST_META_Y}" font-family="sans-serif"
+          font-size="26" font-weight="600" fill="#8ea2c1">${esc(left)}</text>
+    <text x="${CARD_SIZE - POST_PAD}" y="${POST_META_Y}" text-anchor="end"
+          font-family="sans-serif" font-size="26" font-weight="700"
+          fill="${accent}">${esc(right)}</text>
+  </svg>`;
+}
+
+function postFooterSvg() {
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_SIZE}" height="${CARD_SIZE}">
+    <circle cx="${POST_PAD + 13}" cy="1144" r="13" fill="#1d6bf3"/>
+    <text x="${POST_PAD + 38}" y="1154" font-family="sans-serif" font-size="27"
+          font-weight="800" fill="#ffffff" fill-opacity="0.55" letter-spacing="3">NEXA</text>
+    <text x="${CARD_SIZE - POST_PAD}" y="1154" text-anchor="end" font-family="sans-serif"
+          font-size="23" font-weight="600" fill="#ffffff" fill-opacity="0.30">nexa messenger</text>
   </svg>`;
 }
 
 async function renderPostCard(entity) {
   const accent = accentFor(entity.seed || entity.title);
   const artKind = entity.artKind || "text";
-  const hasArt = artKind !== "text";
-  const headline = clip(entity.headline || entity.title, 200);
+  const raw = entity.raw || {};
+  const caption = clip(postCaption(raw) || entity.headline || "", 240);
 
   if (!sharp) {
-    return renderFallbackPng(clip(headline, 70), clip(entity.channelName || "", 60), accent);
+    return renderFallbackPng(clip(caption || entity.title, 70), clip(entity.channelName || "", 60), accent);
   }
 
-  const parts = [
-    { input: Buffer.from(postBgSvg(accent)), top: 0, left: 0 },
-    { input: Buffer.from(postHeaderSvg(entity.channelName || "Nexa channel", accent)), top: 0, left: 0 },
-  ];
+  const parts = [{ input: Buffer.from(postBgSvg(accent)), top: 0, left: 0 }];
 
-  if (artKind === "photo" || artKind === "video") {
-    const raw = await fetchImage(entity.artUrl || "");
-    let artLoaded = false;
-    if (raw) {
+  // Channel avatar (real identity) over an initials tile, so a dead avatar URL
+  // still shows something deliberate instead of a blank square.
+  parts.push({ input: Buffer.from(postChipSvg(entity, accent)), top: 0, left: 0 });
+  const avatar = await fetchImage(entity.channelAvatar || "");
+  if (avatar) {
+    try {
+      const tile = await sharp(avatar)
+        .resize(POST_CHIP, POST_CHIP, { fit: "cover", position: "centre" })
+        .composite([{
+          input: Buffer.from(
+            `<svg width="${POST_CHIP}" height="${POST_CHIP}">
+               <rect width="${POST_CHIP}" height="${POST_CHIP}" rx="26" ry="26" fill="#fff"/>
+             </svg>`),
+          blend: "dest-in",
+        }])
+        .png()
+        .toBuffer();
+      parts.push({ input: tile, top: 84, left: POST_PAD });
+    } catch (e) { /* keep the initials tile */ }
+  }
+  parts.push({ input: Buffer.from(postHeaderSvg(entity, accent)), top: 0, left: 0 });
+
+  /* Vertical flow, top-down. Each block knows its own height, so the next one
+     starts below it. Nothing is positioned by patching coordinates into
+     already-generated markup — that is how the old card ended up top-heavy and
+     how a long caption could collide with the meta strip. */
+  let y = POST_ART_Y;
+  const BOTTOM_LIMIT = POST_META_Y - 104;
+
+  if (artKind === "poll") {
+    // A poll reads question -> ballot, so the question sits above the bars.
+    const q = postCaptionLayout(caption || entity.headline || "Poll", {
+      width: POST_W, align: "start", maxLines: 2, big: false,
+    });
+    parts.push({ input: Buffer.from(postCaptionSvg(q, POST_PAD, y + 40)), top: 0, left: 0 });
+    y = y + 40 + q.height + 48;
+
+    const panelH = postPollHeight(entity);
+    const frameH = Math.min(panelH, BOTTOM_LIMIT - y);
+    parts.push({
+      input: Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_SIZE}" height="${CARD_SIZE}">
+        <rect x="${POST_PAD}" y="${y}" width="${POST_W}" height="${frameH}" rx="40"
+              fill="${accent}" fill-opacity="0.07"
+              stroke="${accent}" stroke-opacity="0.32" stroke-width="2"/>
+      </svg>`),
+      top: 0, left: 0,
+    });
+    parts.push({ input: Buffer.from(postPollPanelSvg(entity, accent, y)), top: 0, left: 0 });
+    y += frameH + 44;
+  } else if (artKind === "photo" || artKind === "video") {
+    const img = await fetchImage(entity.artUrl || "");
+    let placed = false;
+    if (img) {
       try {
-        const rounded = await sharp(raw)
-          .resize(POST_ART.w, POST_ART.h, { fit: "cover", position: "centre" })
+        const rounded = await sharp(img)
+          .resize(POST_W, POST_ART_H, { fit: "cover", position: "centre" })
           .composite([{
             input: Buffer.from(
-              `<svg width="${POST_ART.w}" height="${POST_ART.h}">
-                 <rect width="${POST_ART.w}" height="${POST_ART.h}" rx="44" ry="44" fill="#fff"/>
+              `<svg width="${POST_W}" height="${POST_ART_H}">
+                 <rect width="${POST_W}" height="${POST_ART_H}" rx="40" ry="40" fill="#fff"/>
                </svg>`),
             blend: "dest-in",
           }])
           .png()
           .toBuffer();
-        parts.push({ input: rounded, top: POST_ART.y, left: POST_ART.x });
-        artLoaded = true;
-      } catch (e) { /* fall through to the drawn panel */ }
+        parts.push({ input: rounded, top: POST_ART_Y, left: POST_PAD });
+        placed = true;
+      } catch (e) { /* fall through to the drawn frame */ }
     }
-    if (!artLoaded) {
-      // No usable image (a dead URL, or a video with no thumbnail): draw the
-      // panel rather than leave an empty hole where the art should be.
-      parts.push({ input: Buffer.from(postPanelSvg("file", entity, accent)), top: 0, left: 0 });
-    } else if (artKind === "video") {
-      parts.push({ input: Buffer.from(postPlaySvg()), top: 0, left: 0 });
+    // A dead image URL must not leave a hole: draw the frame so the card still
+    // reads as a media post rather than a text card with a gap.
+    parts.push({ input: Buffer.from(postArtFrameSvg(accent, placed)), top: 0, left: 0 });
+    if (artKind === "video") {
+      parts.push({ input: Buffer.from(postPlaySvg(accent)), top: 0, left: 0 });
+      const dur = postDurationSvg(raw.duration);
+      if (dur) parts.push({ input: Buffer.from(dur), top: 0, left: 0 });
     }
-  } else if (hasArt) {
-    parts.push({ input: Buffer.from(postPanelSvg(artKind, entity, accent)), top: 0, left: 0 });
+    y = POST_ART_Y + POST_ART_H + 76;
+  } else if (artKind === "voice") {
+    // Voice and file panels carry little content, so a 560px frame leaves a
+    // void. Size the frame to the panel and centre it in the art band.
+    const panelH = 300;
+    const fy = POST_ART_Y + Math.round((POST_ART_H - panelH) / 2);
+    parts.push({ input: Buffer.from(postFrameAt(accent, fy, panelH)), top: 0, left: 0 });
+    parts.push({ input: Buffer.from(postVoicePanelSvg(entity, accent, fy, panelH)), top: 0, left: 0 });
+    y = fy + panelH + 76;
+  } else if (artKind === "file") {
+    const panelH = 300;
+    const fy = POST_ART_Y + Math.round((POST_ART_H - panelH) / 2);
+    parts.push({ input: Buffer.from(postFrameAt(accent, fy, panelH)), top: 0, left: 0 });
+    parts.push({ input: Buffer.from(postFilePanelSvg(entity, accent, fy, panelH)), top: 0, left: 0 });
+    y = fy + panelH + 76;
   }
 
-  parts.push({
-    input: Buffer.from(postTextSvg(headline, entity.channelName || "", accent, hasArt)),
-    top: 0, left: 0,
-  });
+  if (artKind === "text") {
+    // No art, so the words ARE the card: set them large and centre the block in
+    // the band between the header and the meta strip.
+    const cap = postCaptionLayout(caption || "Post on Nexa", {
+      width: POST_W, align: "centre", maxLines: 6, big: true,
+    });
+    /* Centre the quote AND the words as one group. Centring the caption alone
+       left a short post hugging the meta strip with a wide dead band above it. */
+    const bandTop = 250;
+    const QUOTE_SIZE = 170;
+    const quoteH = Math.round(QUOTE_SIZE * 0.78);
+    const gap = Math.round(cap.size * 0.1);
+    const groupH = quoteH + gap + cap.height;
+    const groupTop = bandTop + Math.max(0, Math.round(((BOTTOM_LIMIT - bandTop) - groupH) / 2));
+    const quoteBase = groupTop + quoteH;
+    const ty = groupTop + quoteH + gap + cap.size;
+    parts.push({
+      input: Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_SIZE}" height="${CARD_SIZE}">
+        <text x="${CARD_SIZE / 2}" y="${quoteBase}" text-anchor="middle"
+              font-family="Georgia,serif" font-size="${QUOTE_SIZE}"
+              fill="${accent}" fill-opacity="0.72">&#8220;</text>
+      </svg>`),
+      top: 0, left: 0,
+    });
+    parts.push({ input: Buffer.from(postCaptionSvg(cap, POST_PAD, ty)), top: 0, left: 0 });
+  } else if (caption) {
+    // Under the art the caption is a caption: left-aligned, clamped to the room
+    // that is actually left before the meta strip.
+    const room = BOTTOM_LIMIT - y;
+    const maxLines = room > 200 ? 3 : (room > 130 ? 2 : 1);
+    if (room > 60) {
+      const cap = postCaptionLayout(caption, {
+        width: POST_W, align: "start", maxLines, big: false,
+      });
+      parts.push({ input: Buffer.from(postCaptionSvg(cap, POST_PAD, y + cap.size)), top: 0, left: 0 });
+    }
+  }
+
+  parts.push({ input: Buffer.from(postMetaSvg(entity, accent)), top: 0, left: 0 });
+  parts.push({ input: Buffer.from(postFooterSvg()), top: 0, left: 0 });
 
   return sharp({
     create: { width: CARD_SIZE, height: CARD_SIZE, channels: 4, background: { r: 4, g: 7, b: 14, alpha: 1 } },
@@ -690,6 +1054,127 @@ function appLinkTarget(kind, deepLink) {
     return url.replace("/dashboard.html", "/join.html");
   }
   return url;
+}
+
+/* ── post landing page ─────────────────────────────────────────────────────
+   The card in a chat list is a thumbnail; this is the page a recipient lands on
+   after tapping it. It mirrors the post itself — same header, same media, same
+   caption, same stats — so the jump from preview to page has no surprises. */
+function postLandingHtml(entity, appHref, schemeHref) {
+  const accent = accentFor(entity.seed || entity.title);
+  const raw = entity.raw || {};
+  const kind = entity.artKind || "text";
+  const caption = clip(postCaption(raw), 700);
+  const eng = postEngagement(raw);
+  const ago = postAgo(entity.createdAt);
+  const handle = entity.channelHandle
+    ? (String(entity.channelHandle).charAt(0) === "@" ? entity.channelHandle : "@" + entity.channelHandle)
+    : "";
+  const subs = Number(entity.subscriberCount) || 0;
+  const byline = [handle, subs ? fmtCount(subs) + " subscriber" + (subs === 1 ? "" : "s") : ""]
+    .filter(Boolean).join(" · ");
+  const av = safeImg(entity.channelAvatar, "");
+
+  const head = `<div class="pc-head">
+    <div class="pc-av"><span>${esc(initials(entity.channelName || "N"))}</span>
+      ${av ? `<img src="${esc(av)}" alt="" loading="lazy" onerror="this.remove()">` : ""}
+    </div>
+    <div class="pc-id">
+      <div class="pc-nm">${esc(clip(entity.channelName || "Nexa channel", 42))}
+        <span class="pc-vf"><svg viewBox="0 0 24 24" width="9" height="9" fill="none"
+          stroke="#fff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 12.5 9 17.5 20 6.5"/></svg></span>
+      </div>
+      <div class="pc-by">${esc(byline || "Nexa channel")}</div>
+    </div>
+    <div class="pc-tag">POST</div>
+  </div>`;
+
+  let hero = "";
+  if (kind === "photo" || kind === "video") {
+    const src = safeImg(entity.artUrl, "");
+    if (src) {
+      const dur = Number(raw.duration) || 0;
+      hero = `<div class="pc-hero-wrap">
+        <img class="pc-hero" src="${esc(src)}" alt=""
+             onerror="this.style.display='none'">
+        ${kind === "video" ? `<div class="pc-play"><i></i></div>` : ""}
+        ${kind === "video" && dur > 0 ? `<div class="pc-dur">${esc(fmtClock(dur))}</div>` : ""}
+      </div>`;
+    }
+  }
+
+  let body = "";
+  if (kind === "poll") {
+    const opts = Object.keys(raw.pollOptions || {}).slice(0, 6)
+      .map((k) => raw.pollOptions[k] || {});
+    const counts = opts.map((o) => ((o.voters || []).length));
+    const total = counts.reduce((a, b) => a + b, 0);
+    body = `<div class="pc-poll">
+      <div class="pc-q">${esc(clip(raw.pollQuestion || entity.headline || "Poll", 200))}</div>
+      ${opts.map((o, i) => {
+        const pct = total ? Math.round((counts[i] / total) * 100) : 0;
+        return `<div class="pc-opt"><div class="pc-obar">
+          <div class="pc-ofill" style="width:${total ? pct : 100}%"></div>
+          <div class="pc-otx"><span>${esc(clip(o.text || "", 44))}</span>
+            ${total ? `<span>${pct}%</span>` : ""}</div>
+        </div></div>`;
+      }).join("")}
+      <div class="pc-fmt" style="margin-top:6px">${total
+        ? esc(fmtCount(total) + " vote" + (total === 1 ? "" : "s"))
+        : "No votes yet"}</div>
+    </div>`;
+  } else if (kind === "file") {
+    const ext = (String(raw.fileName || "").split(".").pop() || "FILE").toUpperCase().slice(0, 5);
+    body = `<div class="pc-file">
+      <div class="pc-fic">${esc(ext)}</div>
+      <div>
+        <div class="pc-fnm">${esc(clip(raw.fileName || "Attachment", 60))}</div>
+        <div class="pc-fmt">${esc(fmtBytes(raw.fileSize) || "Document")}</div>
+      </div>
+    </div>`;
+  } else if (kind === "voice") {
+    const ms = Number(raw.duration) || 0;
+    let seed = 0;
+    for (const ch of String(entity.seed || "v")) seed = (seed * 31 + ch.charCodeAt(0)) >>> 0;
+    const bars = [];
+    for (let i = 0; i < 34; i++) {
+      seed = (seed * 1103515245 + 12345) >>> 0;
+      const h = 22 + (seed % 62);
+      bars.push(`<span class="${i < 11 ? "p" : ""}" style="height:${h}%"></span>`);
+    }
+    body = `<div class="pc-voice">
+      <div class="pc-fic" style="border-radius:50%">▶</div>
+      <div class="pc-wave">${bars.join("")}</div>
+      <div class="pc-fmt" style="margin:0">${esc(ms > 0 ? fmtClock(ms) : "Voice")}</div>
+    </div>`;
+  }
+
+  if (caption && kind !== "poll") {
+    body += `<div class="pc-body"><div class="pc-tx">${esc(caption)}</div></div>`;
+  }
+
+  const stats = [];
+  if (eng.views) stats.push(`<span><b>${esc(fmtCount(eng.views))}</b> views</span>`);
+  if (eng.comments) stats.push(`<span><b>${esc(fmtCount(eng.comments))}</b> comments</span>`);
+  if (eng.reactions) stats.push(`<span><b>${esc(fmtCount(eng.reactions))}</b> reactions</span>`);
+  const statsRow = `<div class="pc-stats">
+    ${stats.join("")}
+    <span class="sp">${esc(ago || "")}${entity.authorName ? " · by " + esc(clip(entity.authorName, 24)) : ""}</span>
+  </div>`;
+
+  return `<div class="pc" style="--ac:${esc(accent)}">
+    ${head}
+    ${hero}
+    ${body}
+    ${statsRow}
+    <div class="pc-cta">
+      <a class="b" id="nxOpen" href="${esc(appHref)}" data-target="${esc(entity.deepLink)}"
+         data-scheme="${esc(schemeHref)}">Open this post in Nexa</a>
+      <a class="g" href="${esc(entity.deepLink)}">Open in browser</a>
+      <div class="h">Opens the Nexa app if you have it — otherwise continues in your browser.</div>
+    </div>
+  </div>`;
 }
 
 function shareHtml(kind, id, entity, selfOrigin) {
@@ -758,22 +1243,81 @@ function shareHtml(kind, id, entity, selfOrigin) {
      background:transparent;border:1px solid rgba(120,150,200,.28);color:#c9d8ee;
      font-size:14.5px;font-weight:600;text-decoration:none}
   .h{font-size:12px;color:#6f8ab5;margin-top:14px;line-height:1.5}
+
+  /* ── post preview ─────────────────────────────────────────────────────── */
+  .pc{width:100%;max-width:460px;text-align:left;
+      background:rgba(16,24,38,.9);border:1px solid rgba(120,150,200,.22);
+      border-radius:24px;overflow:hidden;box-shadow:0 24px 70px -20px #000}
+  .pc-head{display:flex;align-items:center;gap:11px;padding:15px 17px 13px}
+  .pc-av{position:relative;width:42px;height:42px;border-radius:13px;flex:none;
+         overflow:hidden;background:var(--ac,#1d6bf3);display:flex;align-items:center;
+         justify-content:center;font-weight:800;font-size:16px;color:#fff}
+  .pc-av img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+  .pc-id{min-width:0;flex:1}
+  .pc-nm{font-size:15px;font-weight:800;white-space:nowrap;overflow:hidden;
+         text-overflow:ellipsis;display:flex;align-items:center;gap:5px}
+  .pc-vf{width:14px;height:14px;border-radius:50%;background:var(--ac,#1d6bf3);
+         display:inline-flex;align-items:center;justify-content:center;flex:none}
+  .pc-by{font-size:11.5px;color:#8ea2c1;margin-top:2px;white-space:nowrap;
+         overflow:hidden;text-overflow:ellipsis}
+  .pc-tag{font-size:9.5px;letter-spacing:1.6px;font-weight:800;color:var(--ac,#1d6bf3);
+          border:1px solid color-mix(in srgb,var(--ac,#1d6bf3) 45%,transparent);
+          border-radius:99px;padding:4px 9px;flex:none}
+  .pc-hero{display:block;width:100%;aspect-ratio:16/10;object-fit:cover;background:#0a1120}
+  .pc-hero-wrap{position:relative;background:#0a1120}
+  .pc-play{position:absolute;inset:0;display:flex;align-items:center;
+           justify-content:center;pointer-events:none}
+  .pc-play i{width:60px;height:60px;border-radius:50%;
+             background:rgba(0,0,0,.42);border:2px solid rgba(255,255,255,.62);
+             display:flex;align-items:center;justify-content:center}
+  .pc-play i::after{content:"";display:block;margin-left:5px;
+                    border-left:20px solid #fff;border-top:12px solid transparent;
+                    border-bottom:12px solid transparent}
+  .pc-dur{position:absolute;right:11px;bottom:11px;background:rgba(0,0,0,.68);
+          border-radius:8px;padding:3px 8px;font-size:12px;font-weight:700}
+  .pc-body{padding:15px 17px 0}
+  .pc-tx{font-size:16px;line-height:1.5;color:#eef3fc;white-space:pre-wrap;
+         word-break:break-word}
+  .pc-poll{padding:2px 17px 4px}
+  .pc-q{font-size:15.5px;font-weight:800;margin-bottom:12px;line-height:1.4}
+  .pc-opt{margin-bottom:9px}
+  .pc-obar{position:relative;height:38px;border-radius:11px;overflow:hidden;
+           background:rgba(255,255,255,.055)}
+  .pc-ofill{position:absolute;inset:0 auto 0 0;background:var(--ac,#1d6bf3);
+            opacity:.42;border-radius:11px}
+  .pc-otx{position:relative;display:flex;align-items:center;justify-content:space-between;
+          height:100%;padding:0 12px;font-size:13.5px;font-weight:700}
+  .pc-file{display:flex;align-items:center;gap:12px;margin:0 17px;
+           background:rgba(255,255,255,.055);border-radius:14px;padding:13px}
+  .pc-fic{width:42px;height:42px;border-radius:11px;flex:none;
+          background:var(--ac,#1d6bf3);opacity:.9;display:flex;align-items:center;
+          justify-content:center;font-size:11px;font-weight:800;color:#fff}
+  .pc-fnm{font-size:13.5px;font-weight:700;word-break:break-word}
+  .pc-fmt{font-size:11.5px;color:#8ea2c1;margin-top:2px}
+  .pc-voice{display:flex;align-items:center;gap:12px;margin:0 17px;
+            background:rgba(255,255,255,.055);border-radius:14px;padding:13px 15px}
+  .pc-wave{display:flex;align-items:center;gap:2.5px;height:32px;flex:1}
+  .pc-wave span{width:2.5px;border-radius:2px;background:var(--ac,#1d6bf3);opacity:.55}
+  .pc-wave span.p{opacity:1}
+  .pc-stats{display:flex;align-items:center;gap:15px;padding:13px 17px;
+            margin-top:13px;border-top:1px solid rgba(255,255,255,.08);
+            font-size:12px;color:#8ea2c1;font-weight:600}
+  .pc-stats b{color:#c9d8ee;font-weight:800}
+  .pc-stats .sp{margin-left:auto}
+  .pc-cta{padding:13px 17px 17px;display:flex;flex-direction:column;gap:9px}
+  .pc-cta .b,.pc-cta .g{margin-bottom:0}
 </style></head><body>
-<div class="c">
-  ${isPost
-    ? `<div class="k">${esc(entity.channelName || "Channel")} · Channel post</div>
-       <div class="q">${esc(clip(entity.headline || entity.title, 420))}</div>
-       ${entity.subtitle ? `<div class="s">${esc(entity.subtitle)}</div>` : ""}`
-    : `<img class="a" src="${esc(safeImg(entity.imageUrl, APP_ORIGIN + "/icon-192.png"))}" alt=""
+${isPost ? postLandingHtml(entity, appHref, schemeHref) : `<div class="c">
+  <img class="a" src="${esc(safeImg(entity.imageUrl, APP_ORIGIN + "/icon-192.png"))}" alt=""
        onerror="this.onerror=null;this.src='${APP_ORIGIN}/icon-192.png'">
-       <div class="k">${esc(entity.badge)} on Nexa</div>
-       <div class="n">${esc(entity.title)}</div>
-       <div class="s">${esc(desc)}</div>`}
+  <div class="k">${esc(entity.badge)} on Nexa</div>
+  <div class="n">${esc(entity.title)}</div>
+  <div class="s">${esc(desc)}</div>
   <a class="b" id="nxOpen" href="${esc(appHref)}" data-target="${esc(entity.deepLink)}"
-     data-scheme="${esc(schemeHref)}">${isPost ? "Continue the conversation" : "Open in Nexa"}</a>
-  <a class="g" href="${esc(isPost ? entity.deepLink : open)}">Open in browser</a>
+     data-scheme="${esc(schemeHref)}">Open in Nexa</a>
+  <a class="g" href="${esc(open)}">Open in browser</a>
   <div class="h">Opens the Nexa app if you have it — otherwise continues in your browser.</div>
-</div>
+</div>`}
 <script>
   // Inside the native app the WebView already has a session: continue straight
   // to the real destination instead of showing a landing card.
@@ -901,6 +1445,12 @@ module.exports = {
   postArtKind,
   postHeadline,
   postArtMeta,
+  postCaption,
+  postEngagement,
+  postAgo,
+  fmtCount,
+  fmtBytes,
+  fmtClock,
   cloudThumbFor,
   shareHtml,
   androidIntentUrl,

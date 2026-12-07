@@ -18,13 +18,16 @@ const DATA = {
   },
   groups: { g1: { name: "Weekend Football", membersCount: 24, inviteCode: "grp_code" } },
   channels: {
-    c1: { name: "Nexa Design Weekly", subscribersCount: 128, inviteCode: "chan_code", isPublic: true },
+    c1: { name: "Nexa Design Weekly", handle: "@nexadesign", subscribersCount: 12480,
+      inviteCode: "chan_code", isPublic: true },
     cpriv: { name: "Secret Studio", subscribersCount: 4, isPublic: false },
   },
   posts: {
     // keyed "<channelId>/<postId>"
     "c1/ptext": { text: "Shipping the new design system today.", createdAt: 1 },
-    "c1/pphoto": { text: "Grid study", image: "https://res.cloudinary.com/doasf3d1u/image/upload/sample.jpg", createdAt: 2 },
+    "c1/pphoto": { caption: "Grid study", authorName: "Ada Obi", image: "https://res.cloudinary.com/doasf3d1u/image/upload/sample.jpg",
+      createdAt: Date.now() - 3 * 3600e3, viewsUids: ["a", "b", "c"], commentsCount: 2,
+      reactions: { "\u2764": ["a", "b"] } },
     "c1/pvideo": { text: "Motion test", video: "https://res.cloudinary.com/doasf3d1u/video/upload/clip.mp4", createdAt: 3 },
     "c1/ppoll": {
       type: "poll", pollQuestion: "Which palette?",
@@ -80,6 +83,7 @@ require.cache["stub-firebase-admin"] = {
 const {
   resolveEntity, shareHtml, renderCard, renderPostCard,
   postArtKind, postHeadline, postArtMeta, cloudThumbFor,
+  postCaption, postEngagement, postAgo, fmtCount, fmtBytes, fmtClock,
   androidIntentUrl, nexaSchemeUrl,
 } = require("./share-pages.js");
 
@@ -107,7 +111,9 @@ function eq(name, actual, expected) {
 
   const c = await resolveEntity("channel", "c1");
   eq("channel title", c.title, "Nexa Design Weekly");
-  eq("channel subtitle counts subscribers", c.subtitle, "128 subscribers");
+  // Counts land in og:description, so they are abbreviated ("12.5K"), never
+  // the raw 12480 — a bare digit string reads as noise in a link preview.
+  eq("channel subtitle counts subscribers", c.subtitle, "12.5K subscribers");
   ok("channel deep link carries the invite code", /joinChannel=chan_code$/.test(c.deepLink));
 
   const v = await resolveEntity("video", "v1");
@@ -225,7 +231,7 @@ function eq(name, actual, expected) {
   eq("post title is the post's own words", pt.title, "Shipping the new design system today.");
   eq("post badge is Post", pt.badge, "Post");
   eq("post carries the channel name", pt.channelName, "Nexa Design Weekly");
-  ok("post subtitle mentions subscribers", /128 subscribers/.test(pt.subtitle), pt.subtitle);
+  ok("post subtitle mentions subscribers", /12\.5K subscribers/.test(pt.subtitle), pt.subtitle);
   ok("post deep link carries channelId_postId", /\?post=c1_ptext$/.test(pt.deepLink), pt.deepLink);
   eq("post art kind for text-only", pt.artKind, "text");
 
@@ -285,6 +291,46 @@ function eq(name, actual, expected) {
   eq("postArtMeta counts one option singularly",
     postArtMeta({ pollOptions: { a: {} } }, "poll"), "1 option");
 
+  console.log("\n5c-2) post card content (what a recipient sees)");
+  /* A channel MEDIA post keeps the author's words in `caption`, not `text` —
+     the media composer writes it there. Reading only `text` is what shipped
+     caption-less cards, so this is the regression that matters most. */
+  eq("postCaption reads a media caption", postCaption({ caption: "Grid study" }), "Grid study");
+  eq("postCaption reads a text post", postCaption({ text: "Hello" }), "Hello");
+  eq("postCaption prefers caption over text", postCaption({ caption: "cap", text: "txt" }), "cap");
+  eq("postCaption is empty when neither exists", postCaption({}), "");
+
+  eq("fmtCount keeps a decimal below 100K", fmtCount(12480), "12.5K");
+  eq("fmtCount drops a trailing .0", fmtCount(2000), "2K");
+  eq("fmtCount rounds past 100K", fmtCount(184000), "184K");
+  eq("fmtCount handles millions", fmtCount(2400000), "2.4M");
+  eq("fmtCount leaves small numbers alone", fmtCount(642), "642");
+  eq("fmtBytes renders MB", fmtBytes(4823421), "4.6 MB");
+  eq("fmtBytes renders KB", fmtBytes(2048), "2 KB");
+  eq("fmtBytes is blank for zero", fmtBytes(0), "");
+  eq("fmtClock pads seconds", fmtClock(47000), "0:47");
+  eq("fmtClock renders minutes", fmtClock(92000), "1:32");
+
+  /* Engagement must read BOTH shapes the app writes: an array of uids
+     (viewsUids) and a plain counter (viewsCount). */
+  eq("engagement counts viewsUids",
+    postEngagement({ viewsUids: ["a", "b", "c"], commentsCount: 2 }).views, 3);
+  eq("engagement falls back to viewsCount",
+    postEngagement({ viewsCount: 40 }).views, 40);
+  eq("engagement sums reaction arrays",
+    postEngagement({ reactions: { "\u2764": ["a", "b"], "\ud83d\udd25": ["c"] } }).reactions, 3);
+  eq("engagement tolerates reaction numbers",
+    postEngagement({ reactions: { "\u2764": 7 } }).reactions, 7);
+  eq("engagement is zero for a bare post", postEngagement({}).views, 0);
+
+  ok("postAgo says just now", postAgo(Date.now() - 5000) === "just now", postAgo(Date.now() - 5000));
+  ok("postAgo says hours", /h ago$/.test(postAgo(Date.now() - 3 * 3600e3)));
+  ok("postAgo says days", /d ago$/.test(postAgo(Date.now() - 3 * 86400e3)));
+  eq("postAgo is blank without a timestamp", postAgo(null), "");
+  // A Firestore Timestamp must be understood, not just a number.
+  eq("postAgo accepts a Timestamp shape",
+    postAgo({ toMillis: () => Date.now() - 3 * 3600e3 }), "3h ago");
+
   console.log("\n5d) post landing page");
   const postHtml = shareHtml("post", "c1_ptext", pt, "https://backend.test");
   ok("post page has og tags for the post", /property="og:title" content="Shipping the new design system today\."/.test(postHtml));
@@ -292,7 +338,9 @@ function eq(name, actual, expected) {
     /property="og:image" content="https:\/\/backend\.test\/s\/post\/c1_ptext\/image\.png"/.test(postHtml));
   ok("post page names the channel", /Nexa Design Weekly/.test(postHtml));
   ok("post page shows the post text, not a generic name", /Shipping the new design system today\./.test(postHtml));
-  ok("post page CTA is post-specific", /Continue the conversation/.test(postHtml));
+  // The CTA must name the POST, not use the generic entity wording — the whole
+  // point of the post card is that the recipient knows a specific post awaits.
+  ok("post page CTA is post-specific", /Open this post in Nexa/.test(postHtml));
   ok("post page does not render the generic avatar block", !/<img class="a"/.test(postHtml));
   ok("post page still offers the browser escape hatch", /Open in browser/.test(postHtml));
   // The escape hatch must land on the POST, not the bare dashboard — otherwise
@@ -309,6 +357,63 @@ function eq(name, actual, expected) {
     ...pt, headline: '<script>alert(1)</script>', title: '<script>alert(1)</script>',
   }, "https://b.test");
   ok("post headline is escaped", /&lt;script&gt;alert\(1\)/.test(escapedPost) && !/<script>alert/.test(escapedPost));
+
+  console.log("\n5d-2) post landing page shows the post, not a name card");
+  /* Each media kind must render its OWN preview element on the page. Before
+     this, every post rendered as a bare headline and a "POST" label. */
+  /* Resolve real post entities — the channel identity (name, handle, subscriber
+     count, avatar) comes from the resolver, so a hand-built literal would not
+     prove the page actually reads it. */
+  const rPhoto = await resolveEntity("post", "c1_pphoto");
+  const plPhoto = shareHtml("post", "c1_pphoto", rPhoto, "https://backend.test");
+  ok("photo post page shows the image", /class="pc-hero"/.test(plPhoto));
+  ok("photo post page shows the caption", /Grid study/.test(plPhoto));
+
+  const plVideo = shareHtml("post", "c1_pvideo", {
+    ...(await resolveEntity("post", "c1_pvideo")),
+    artKind: "video", artUrl: "https://res.cloudinary.com/x/video/upload/a.jpg",
+    raw: { caption: "Watch", duration: 92000 },
+  }, "https://backend.test");
+  ok("video post page shows a play affordance", /class="pc-play"/.test(plVideo));
+  ok("video post page shows the duration", /1:32/.test(plVideo));
+
+  const plPoll = shareHtml("post", "c1_ppoll", {
+    ...(await resolveEntity("post", "c1_ppoll")), artKind: "poll",
+    raw: { type: "poll", pollQuestion: "Q?", pollOptions: {
+      a: { text: "Yes", voters: ["1", "2", "3"] }, b: { text: "No", voters: ["4"] } } },
+  }, "https://backend.test");
+  ok("poll post page renders option bars", /class="pc-ofill"/.test(plPoll));
+  ok("poll post page renders the vote share", /75%/.test(plPoll));
+  ok("poll post page renders the total votes", /4 votes/.test(plPoll));
+
+  const plFile = shareHtml("post", "c1_pfile", {
+    ...(await resolveEntity("post", "c1_pfile")), artKind: "file",
+    raw: { fileUrl: "u", fileName: "brief.pdf", fileSize: 2048 },
+  }, "https://backend.test");
+  ok("file post page names the document", /brief\.pdf/.test(plFile));
+  ok("file post page shows the size", /2 KB/.test(plFile));
+
+  const plVoice = shareHtml("post", "c1_pvoice", {
+    ...(await resolveEntity("post", "c1_pvoice")), artKind: "voice",
+    raw: { audio: "u", duration: 47000 },
+  }, "https://backend.test");
+  ok("voice post page renders a waveform", /class="pc-wave"/.test(plVoice));
+  ok("voice post page shows the duration", /0:47/.test(plVoice));
+
+  ok("post page shows view counts", /views/.test(plPhoto));
+  ok("post page shows the author", /Ada Obi/.test(plPhoto));
+  ok("post page shows the subscriber count", /12\.5K subscribers/.test(plPhoto));
+  ok("post page shows the channel handle", /@nexadesign/.test(plPhoto));
+
+  /* The channel avatar must degrade to initials WITHOUT injecting HTML through
+     an onerror attribute (that is how you get an XSS or a broken card). */
+  const plAv = shareHtml("post", "c1_pav", {
+    ...(await resolveEntity("post", "c1_ptext")),
+    channelAvatar: "https://res.cloudinary.com/x/image/upload/av.jpg",
+    raw: { text: "hi" },
+  }, "https://backend.test");
+  ok("avatar image is layered over the initials tile", /pc-av"><span>ND<\/span>/.test(plAv));
+  ok("avatar fallback does not inject html via onerror", !/outerHTML=/.test(plAv));
 
   console.log("\n5e) post card rendering");
   const textCard = await renderPostCard(pt);
