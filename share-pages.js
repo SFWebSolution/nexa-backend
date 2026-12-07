@@ -347,7 +347,296 @@ async function resolveEntity(kind, id) {
     };
   }
 
+  if (kind === "post") {
+    /* Token is "<channelId>_<postId>". Firestore auto-ids are [A-Za-z0-9]{20}
+       with no underscore, so the FIRST underscore is always the separator and
+       the ids can never contain one themselves. */
+    const token = String(id || "");
+    const cut = token.indexOf("_");
+    if (cut <= 0) return null;
+    const channelId = token.slice(0, cut);
+    const postId = token.slice(cut + 1);
+    if (!channelId || !postId) return null;
+    if (!/^[A-Za-z0-9]+$/.test(channelId) || !/^[A-Za-z0-9]+$/.test(postId)) return null;
+
+    const chSnap = await db.collection("channels").doc(channelId).get();
+    if (!chSnap.exists) return null;
+    const c = chSnap.data() || {};
+    // A post inside a non-public channel must not get a public card just
+    // because someone pasted its ids into a share URL (same rule as videos).
+    if (c.isPublic === false) return null;
+
+    const postSnap = await db.collection("channels").doc(channelId).collection("posts").doc(postId).get();
+    if (!postSnap.exists) return null;
+    const p = postSnap.data() || {};
+
+    const artKind = postArtKind(p);
+    const headline = postHeadline(p);
+    const artMeta = postArtMeta(p, artKind);
+    const subs = c.subscribersCount || (c.subscriberUids || []).length || 0;
+    const subtitleBits = [];
+    if (artMeta) subtitleBits.push(artMeta);
+    subtitleBits.push(
+      subs ? `${subs} subscriber${subs === 1 ? "" : "s"}` : "Nexa channel"
+    );
+    return {
+      title: clip(headline, 90),
+      subtitle: subtitleBits.join(" · "),
+      imageUrl: postArtUrl(p, artKind),
+      badge: "Post",
+      channelName: c.name || "Nexa channel",
+      headline,
+      artKind,
+      artUrl: postArtUrl(p, artKind),
+      artMeta,
+      pollOptions: p.pollOptions || null,
+      seed: `${channelId}:${postId}`,
+      deepLink: `${APP_ORIGIN}/dashboard.html?post=${encodeURIComponent(channelId + "_" + postId)}`,
+    };
+  }
+
   return null;
+}
+
+// ── channel post cards ─────────────────────────────────────────────────────
+/* A post card is deliberately NOT the same shape as a profile/channel/video
+   card. Those are entities, and "square avatar above a name" reads correctly
+   for an entity. A post is a piece of CONTENT, so the content is the hero: a
+   wide art strip, the post's own words set large, and the channel reduced to a
+   chip in the corner. That is what makes a shared post look like a post. */
+const POST_ART = { x: 130, y: 176, w: 940, h: 470 };
+
+/** Cloudinary renders a poster frame for a video; mirror the app's own rule. */
+function cloudThumbFor(url) {
+  const u = String(url || "");
+  if (u.indexOf("res.cloudinary.com") === -1 || u.indexOf("/video/upload/") === -1) return "";
+  return u.replace("/video/upload/", "/video/upload/so_0,w_940/")
+    .replace(/\.(mp4|webm|mov|m4v|avi|ogv)(\?.*)?$/i, ".jpg$2");
+}
+
+function postArtKind(p) {
+  if (p.type === "poll" && p.pollOptions) return "poll";
+  if (p.image) return "photo";
+  if (p.video) return "video";
+  if (p.fileUrl) return "file";
+  if (p.audio) return "voice";
+  return "text";
+}
+
+function postHeadline(p) {
+  if (p.type === "poll" && p.pollQuestion) return String(p.pollQuestion);
+  const t = String(p.text || "").trim();
+  return t || "Post on Nexa";
+}
+
+function postOptionCount(p) {
+  return Object.keys(p.pollOptions || {}).length;
+}
+
+/** A media descriptor for the card art — empty for a plain text post. */
+function postArtUrl(p, kind) {
+  if (kind === "photo") return String(p.image || "");
+  if (kind === "video") return String(p.thumbUrl || cloudThumbFor(p.video) || "");
+  return "";
+}
+
+function postArtMeta(p, kind) {
+  if (kind === "poll") {
+    const n = postOptionCount(p);
+    return n ? n + " option" + (n === 1 ? "" : "s") : "Poll";
+  }
+  if (kind === "voice") {
+    const ms = Number(p.duration || 0);
+    const secs = Math.max(1, Math.round(ms / 1000));
+    return (Math.floor(secs / 60) ? Math.floor(secs / 60) + "m " : "") + (secs % 60) + "s voice note";
+  }
+  if (kind === "file") return String(p.fileName || "Attachment");
+  if (kind === "video") return "Video";
+  return "";
+}
+
+function postBgSvg(accent) {
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_SIZE}" height="${CARD_SIZE}">
+    <defs>
+      <linearGradient id="pbg" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#0b1220"/>
+        <stop offset="58%" stop-color="#070c16"/>
+        <stop offset="100%" stop-color="#04070e"/>
+      </linearGradient>
+      <radialGradient id="pglow" cx="50%" cy="22%" r="58%">
+        <stop offset="0%" stop-color="${accent}" stop-opacity="0.34"/>
+        <stop offset="100%" stop-color="${accent}" stop-opacity="0"/>
+      </radialGradient>
+    </defs>
+    <rect width="${CARD_SIZE}" height="${CARD_SIZE}" fill="url(#pbg)"/>
+    <rect width="${CARD_SIZE}" height="${CARD_SIZE}" fill="url(#pglow)"/>
+    <text x="600" y="1128" text-anchor="middle" font-family="sans-serif"
+          font-size="30" font-weight="700" fill="#ffffff" fill-opacity="0.34"
+          letter-spacing="4">NEXA</text>
+  </svg>`;
+}
+
+function postHeaderSvg(channelName, accent) {
+  const name = clip(channelName, 34);
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_SIZE}" height="${CARD_SIZE}">
+    <circle cx="104" cy="104" r="26" fill="${accent}" fill-opacity="0.9"/>
+    <text x="146" y="116" font-family="sans-serif" font-size="34" font-weight="700"
+          fill="#e8eefb">${esc(name)}</text>
+    <text x="1070" y="114" text-anchor="end" font-family="sans-serif" font-size="24"
+          font-weight="700" fill="${accent}" letter-spacing="3">CHANNEL POST</text>
+  </svg>`;
+}
+
+function postPlaySvg() {
+  const cx = POST_ART.x + POST_ART.w / 2;
+  const cy = POST_ART.y + POST_ART.h / 2;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_SIZE}" height="${CARD_SIZE}">
+    <circle cx="${cx}" cy="${cy}" r="72" fill="#000000" fill-opacity="0.42"/>
+    <circle cx="${cx}" cy="${cy}" r="72" fill="none" stroke="#ffffff" stroke-opacity="0.55" stroke-width="3"/>
+    <path d="M ${cx - 22} ${cy - 34} L ${cx + 38} ${cy} L ${cx - 22} ${cy + 34} Z" fill="#ffffff"/>
+  </svg>`;
+}
+
+/** Poll / voice / file get a drawn panel instead of a photo. */
+function postPanelSvg(kind, entity, accent) {
+  const { x, y, w, h } = POST_ART;
+  const inner = `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="48"
+        fill="${accent}" fill-opacity="0.10" stroke="${accent}" stroke-opacity="0.38" stroke-width="2"/>`;
+  if (kind === "poll") {
+    const opts = Object.keys(entity.pollOptions || {}).slice(0, 4);
+    const rows = opts.map((k, i) => {
+      const oy = y + 150 + i * 74;
+      return `<rect x="${x + 74}" y="${oy}" width="${w - 148}" height="52" rx="26"
+              fill="${accent}" fill-opacity="${0.30 - i * 0.05}"/>
+              <text x="${x + 104}" y="${oy + 36}" font-family="sans-serif" font-size="28"
+              font-weight="600" fill="#eef3fc">${esc(clip((entity.pollOptions[k] || {}).text || "", 40))}</text>`;
+    }).join("");
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_SIZE}" height="${CARD_SIZE}">
+      ${inner}
+      <text x="${x + 74}" y="${y + 96}" font-family="sans-serif" font-size="26"
+            font-weight="700" fill="${accent}" letter-spacing="3">POLL</text>
+      ${rows}
+    </svg>`;
+  }
+  if (kind === "voice") {
+    const bars = [];
+    let seed = 0;
+    for (const ch of String(entity.seed || "v")) seed = (seed * 31 + ch.charCodeAt(0)) >>> 0;
+    const n = 26;
+    for (let i = 0; i < n; i++) {
+      seed = (seed * 1103515245 + 12345) >>> 0;
+      const bh = 40 + (seed % 190);
+      bars.push(`<rect x="${x + 90 + i * 30}" y="${y + h / 2 - bh / 2}" width="12"
+                 height="${bh}" rx="6" fill="${accent}" fill-opacity="0.85"/>`);
+    }
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_SIZE}" height="${CARD_SIZE}">
+      ${inner}${bars.join("")}
+      <text x="${x + w / 2}" y="${y + h - 54}" text-anchor="middle" font-family="sans-serif"
+            font-size="28" font-weight="600" fill="#c9d8ee">${esc(entity.artMeta || "Voice note")}</text>
+    </svg>`;
+  }
+  // file
+  const cx = x + w / 2;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_SIZE}" height="${CARD_SIZE}">
+    ${inner}
+    <rect x="${cx - 62}" y="${y + 92}" width="124" height="150" rx="16"
+          fill="${accent}" fill-opacity="0.85"/>
+    <path d="M ${cx + 16} ${y + 92} L ${cx + 62} ${y + 138} L ${cx + 62} ${y + 92} Z"
+          fill="#0a1020" fill-opacity="0.35"/>
+    <text x="${cx}" y="${y + h - 66}" text-anchor="middle" font-family="sans-serif"
+          font-size="28" font-weight="600" fill="#c9d8ee">${esc(clip(entity.artMeta || "Attachment", 46))}</text>
+  </svg>`;
+}
+
+function postTextSvg(headline, channelName, accent, hasArt) {
+  const SAFE_W = 940;
+  let size = 66;
+  if (headline.length > 40) size = 56;
+  if (headline.length > 70) size = 46;
+  if (headline.length > 100) size = 40;
+  const lines = wrapLines(headline, SAFE_W, size, 800, hasArt ? 3 : 4);
+
+  /* With art the headline sits under the art strip. Without art it is the whole
+     card, so centre the text block vertically instead of pinning it high and
+     leaving half the canvas empty. */
+  const blockH = (lines.length - 1) * (size + 10) + size + 62;
+  let ty = hasArt ? 736 : Math.round(610 - blockH / 2 + size);
+
+  const quote = hasArt
+    ? ""
+    : `<text x="600" y="${Math.round(ty - size * 1.35)}" text-anchor="middle"
+             font-family="Georgia,serif" font-size="200"
+             fill="${accent}" fill-opacity="0.4">&#8220;</text>`;
+
+  const body = lines.map((line, i) => `<text x="600" y="${ty + i * (size + 10)}"
+      text-anchor="middle" font-family="sans-serif" font-size="${size}"
+      font-weight="800" fill="#ffffff">${esc(line)}</text>`).join("");
+
+  const metaY = ty + (lines.length - 1) * (size + 10) + 62;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_SIZE}" height="${CARD_SIZE}">
+    ${quote}${body}
+    <text x="600" y="${metaY}" text-anchor="middle" font-family="sans-serif"
+          font-size="32" font-weight="600" fill="#9fb0c8">${esc(clip(channelName, 52))}</text>
+  </svg>`;
+}
+
+async function renderPostCard(entity) {
+  const accent = accentFor(entity.seed || entity.title);
+  const artKind = entity.artKind || "text";
+  const hasArt = artKind !== "text";
+  const headline = clip(entity.headline || entity.title, 200);
+
+  if (!sharp) {
+    return renderFallbackPng(clip(headline, 70), clip(entity.channelName || "", 60), accent);
+  }
+
+  const parts = [
+    { input: Buffer.from(postBgSvg(accent)), top: 0, left: 0 },
+    { input: Buffer.from(postHeaderSvg(entity.channelName || "Nexa channel", accent)), top: 0, left: 0 },
+  ];
+
+  if (artKind === "photo" || artKind === "video") {
+    const raw = await fetchImage(entity.artUrl || "");
+    let artLoaded = false;
+    if (raw) {
+      try {
+        const rounded = await sharp(raw)
+          .resize(POST_ART.w, POST_ART.h, { fit: "cover", position: "centre" })
+          .composite([{
+            input: Buffer.from(
+              `<svg width="${POST_ART.w}" height="${POST_ART.h}">
+                 <rect width="${POST_ART.w}" height="${POST_ART.h}" rx="44" ry="44" fill="#fff"/>
+               </svg>`),
+            blend: "dest-in",
+          }])
+          .png()
+          .toBuffer();
+        parts.push({ input: rounded, top: POST_ART.y, left: POST_ART.x });
+        artLoaded = true;
+      } catch (e) { /* fall through to the drawn panel */ }
+    }
+    if (!artLoaded) {
+      // No usable image (a dead URL, or a video with no thumbnail): draw the
+      // panel rather than leave an empty hole where the art should be.
+      parts.push({ input: Buffer.from(postPanelSvg("file", entity, accent)), top: 0, left: 0 });
+    } else if (artKind === "video") {
+      parts.push({ input: Buffer.from(postPlaySvg()), top: 0, left: 0 });
+    }
+  } else if (hasArt) {
+    parts.push({ input: Buffer.from(postPanelSvg(artKind, entity, accent)), top: 0, left: 0 });
+  }
+
+  parts.push({
+    input: Buffer.from(postTextSvg(headline, entity.channelName || "", accent, hasArt)),
+    top: 0, left: 0,
+  });
+
+  return sharp({
+    create: { width: CARD_SIZE, height: CARD_SIZE, channels: 4, background: { r: 4, g: 7, b: 14, alpha: 1 } },
+  })
+    .composite(parts)
+    .jpeg({ quality: 88, progressive: true })
+    .toBuffer();
 }
 
 // ── routes ─────────────────────────────────────────────────────────────────
@@ -404,11 +693,17 @@ function appLinkTarget(kind, deepLink) {
 }
 
 function shareHtml(kind, id, entity, selfOrigin) {
+  const isPost = kind === "post";
   const base = selfOrigin || APP_ORIGIN;
   const pageUrl = `${base}/s/${kind}/${encodeURIComponent(id)}`;
   const imgUrl = `${pageUrl}/image.png`;
   const title = `${entity.title} · Nexa`;
-  const desc = entity.subtitle || "Join the conversation on Nexa Messenger.";
+  /* A post's subtitle is only its media kind + subscriber count ("2 options ·
+     128 subscribers"). On its own that tells a chat app's link preview nothing
+     about where the post lives, so name the channel in front of it. */
+  const desc = isPost
+    ? [entity.channelName, entity.subtitle].filter(Boolean).join(" · ")
+    : (entity.subtitle || "Join the conversation on Nexa Messenger.");
   const open = `${APP_ORIGIN}/dashboard.html`;
   /* The intent must target a path the APK actually claims, or Android matches
      no filter and jumps straight to the browser. Its verified App Links cover
@@ -453,6 +748,8 @@ function shareHtml(kind, id, entity, selfOrigin) {
      display:block;background:#1d6bf3;font-size:40px;line-height:104px;font-weight:800}
   .k{font-size:11.5px;letter-spacing:2px;text-transform:uppercase;color:#6f8ab5;font-weight:700}
   .n{font-size:23px;font-weight:800;margin:8px 0 6px;line-height:1.25}
+  .q{font-size:20px;font-weight:700;line-height:1.45;margin:10px 0 12px;color:#fff;
+     display:-webkit-box;-webkit-line-clamp:8;-webkit-box-orient:vertical;overflow:hidden}
   .s{font-size:14px;color:#9fb0c8;line-height:1.5;margin-bottom:20px}
   .b{display:block;width:100%;padding:14px;border-radius:14px;border:none;cursor:pointer;
      background:linear-gradient(135deg,#1d6bf3,#0b4fd0);color:#fff;font-size:15.5px;
@@ -463,14 +760,18 @@ function shareHtml(kind, id, entity, selfOrigin) {
   .h{font-size:12px;color:#6f8ab5;margin-top:14px;line-height:1.5}
 </style></head><body>
 <div class="c">
-  <img class="a" src="${esc(safeImg(entity.imageUrl, APP_ORIGIN + "/icon-192.png"))}" alt=""
+  ${isPost
+    ? `<div class="k">${esc(entity.channelName || "Channel")} · Channel post</div>
+       <div class="q">${esc(clip(entity.headline || entity.title, 420))}</div>
+       ${entity.subtitle ? `<div class="s">${esc(entity.subtitle)}</div>` : ""}`
+    : `<img class="a" src="${esc(safeImg(entity.imageUrl, APP_ORIGIN + "/icon-192.png"))}" alt=""
        onerror="this.onerror=null;this.src='${APP_ORIGIN}/icon-192.png'">
-  <div class="k">${esc(entity.badge)} on Nexa</div>
-  <div class="n">${esc(entity.title)}</div>
-  <div class="s">${esc(desc)}</div>
+       <div class="k">${esc(entity.badge)} on Nexa</div>
+       <div class="n">${esc(entity.title)}</div>
+       <div class="s">${esc(desc)}</div>`}
   <a class="b" id="nxOpen" href="${esc(appHref)}" data-target="${esc(entity.deepLink)}"
-     data-scheme="${esc(schemeHref)}">Open in Nexa</a>
-  <a class="g" href="${esc(open)}">Open in browser</a>
+     data-scheme="${esc(schemeHref)}">${isPost ? "Continue the conversation" : "Open in Nexa"}</a>
+  <a class="g" href="${esc(isPost ? entity.deepLink : open)}">Open in browser</a>
   <div class="h">Opens the Nexa app if you have it — otherwise continues in your browser.</div>
 </div>
 <script>
@@ -568,13 +869,15 @@ function mountShareRoutes(app) {
       }
       const entity = await resolveEntity(kind, id);
       if (!entity) return res.status(404).end();
-      const buf = await renderCard({
-        title: entity.title,
-        subtitle: entity.subtitle,
-        imageUrl: entity.imageUrl,
-        badge: entity.badge,
-        seed: key,
-      });
+      const buf = kind === "post"
+        ? await renderPostCard(entity)
+        : await renderCard({
+            title: entity.title,
+            subtitle: entity.subtitle,
+            imageUrl: entity.imageUrl,
+            badge: entity.badge,
+            seed: key,
+          });
       cardCache.set(key, { buf, at: Date.now() });
       if (cardCache.size > 500) {
         const oldest = [...cardCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
@@ -594,6 +897,11 @@ module.exports = {
   mountShareRoutes,
   resolveEntity,
   renderCard,
+  renderPostCard,
+  postArtKind,
+  postHeadline,
+  postArtMeta,
+  cloudThumbFor,
   shareHtml,
   androidIntentUrl,
   nexaSchemeUrl,

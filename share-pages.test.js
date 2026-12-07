@@ -17,22 +17,49 @@ const DATA = {
     },
   },
   groups: { g1: { name: "Weekend Football", membersCount: 24, inviteCode: "grp_code" } },
-  channels: { c1: { name: "Nexa Design Weekly", subscribersCount: 128, inviteCode: "chan_code" } },
+  channels: {
+    c1: { name: "Nexa Design Weekly", subscribersCount: 128, inviteCode: "chan_code", isPublic: true },
+    cpriv: { name: "Secret Studio", subscribersCount: 4, isPublic: false },
+  },
+  posts: {
+    // keyed "<channelId>/<postId>"
+    "c1/ptext": { text: "Shipping the new design system today.", createdAt: 1 },
+    "c1/pphoto": { text: "Grid study", image: "https://res.cloudinary.com/doasf3d1u/image/upload/sample.jpg", createdAt: 2 },
+    "c1/pvideo": { text: "Motion test", video: "https://res.cloudinary.com/doasf3d1u/video/upload/clip.mp4", createdAt: 3 },
+    "c1/ppoll": {
+      type: "poll", pollQuestion: "Which palette?",
+      pollOptions: { opt_0: { text: "Cobalt", voters: [] }, opt_1: { text: "Emerald", voters: [] } },
+      text: "\ud83d\udcca Poll: Which palette?", createdAt: 4,
+    },
+    "c1/pvoice": { audio: "https://res.cloudinary.com/doasf3d1u/video/upload/vn.webm", duration: 4200, createdAt: 5 },
+    "c1/pfile": { fileUrl: "https://res.cloudinary.com/doasf3d1u/raw/upload/brief.pdf", fileName: "brief.pdf", createdAt: 6 },
+    "cpriv/phidden": { text: "internal draft", createdAt: 7 },
+  },
   videos: { v1: { caption: "Sunset over Accra", authorName: "Ama" } },
 };
 
+// Channels keep their posts in a subcollection, so the stub has to model
+// channels/{id}/posts/{postId}. Everything else stays a flat collection.
 const adminStub = {
   apps: [{}],
   firestore: () => ({
     collection: (coll) => ({
-      doc: (id) => ({
-        get: async () => {
-          const d = (DATA[coll] || {})[id];
+      doc: (id) => {
+        const read = (bucket, key) => {
+          const d = (DATA[bucket] || {})[key];
           return d
-            ? { exists: true, id, data: () => d }
-            : { exists: false, id, data: () => ({}) };
-        },
-      }),
+            ? { exists: true, id: key, data: () => d }
+            : { exists: false, id: key, data: () => ({}) };
+        };
+        return {
+          get: async () => read(coll, id),
+          collection: (sub) => ({
+            doc: (subId) => ({
+              get: async () => read(sub, id + "/" + subId),
+            }),
+          }),
+        };
+      },
       where: () => ({ limit: () => ({ get: async () => ({ empty: true, docs: [] }) }) }),
     }),
   }),
@@ -50,7 +77,11 @@ require.cache["stub-firebase-admin"] = {
   exports: adminStub,
 };
 
-const { resolveEntity, shareHtml, renderCard, androidIntentUrl, nexaSchemeUrl } = require("./share-pages.js");
+const {
+  resolveEntity, shareHtml, renderCard, renderPostCard,
+  postArtKind, postHeadline, postArtMeta, cloudThumbFor,
+  androidIntentUrl, nexaSchemeUrl,
+} = require("./share-pages.js");
 
 let pass = 0, fail = 0;
 function ok(name, cond, extra) {
@@ -187,6 +218,119 @@ function eq(name, actual, expected) {
     title: "Sunset over Accra", subtitle: "by Ama", imageUrl: "", badge: "Video", seed: "v:1",
   });
   ok("video without a thumbnail still renders", Buffer.isBuffer(noThumb) && noThumb.length > 1000);
+
+  console.log("\n5) channel post cards");
+  const pt = await resolveEntity("post", "c1_ptext");
+  ok("text post resolves", !!pt, JSON.stringify(pt));
+  eq("post title is the post's own words", pt.title, "Shipping the new design system today.");
+  eq("post badge is Post", pt.badge, "Post");
+  eq("post carries the channel name", pt.channelName, "Nexa Design Weekly");
+  ok("post subtitle mentions subscribers", /128 subscribers/.test(pt.subtitle), pt.subtitle);
+  ok("post deep link carries channelId_postId", /\?post=c1_ptext$/.test(pt.deepLink), pt.deepLink);
+  eq("post art kind for text-only", pt.artKind, "text");
+
+  // The token rule: ids never contain "_", so the FIRST underscore splits.
+  const pp = await resolveEntity("post", "c1_pphoto");
+  eq("photo post art kind", pp.artKind, "photo");
+  eq("photo post art url is the image", pp.artUrl, "https://res.cloudinary.com/doasf3d1u/image/upload/sample.jpg");
+  eq("photo post title uses the caption", pp.title, "Grid study");
+
+  const pv = await resolveEntity("post", "c1_pvideo");
+  eq("video post art kind", pv.artKind, "video");
+  // A channel video post stores no thumbUrl, so the card derives a Cloudinary
+  // poster frame exactly like the app does — otherwise the card has no art.
+  ok("video post derives a Cloudinary poster",
+    /\/video\/upload\/so_0,w_940\/clip\.jpg$/.test(pv.artUrl), pv.artUrl);
+
+  const pl = await resolveEntity("post", "c1_ppoll");
+  eq("poll post art kind", pl.artKind, "poll");
+  eq("poll headline is the question", pl.title, "Which palette?");
+  ok("poll subtitle counts options", /2 options/.test(pl.subtitle), pl.subtitle);
+
+  const pvo = await resolveEntity("post", "c1_pvoice");
+  eq("voice post art kind", pvo.artKind, "voice");
+  ok("voice subtitle shows the duration", /4s voice note/.test(pvo.subtitle), pvo.subtitle);
+
+  const pf = await resolveEntity("post", "c1_pfile");
+  eq("file post art kind", pf.artKind, "file");
+  ok("file subtitle names the attachment", /brief\.pdf/.test(pf.subtitle), pf.subtitle);
+
+  console.log("\n5b) post card privacy + validation");
+  // A post in a non-public channel must not be previewable — otherwise the
+  // card leaks private content to anyone who guesses two ids.
+  eq("post in a private channel resolves to null", await resolveEntity("post", "cpriv_phidden"), null);
+  eq("missing post resolves to null", await resolveEntity("post", "c1_nope"), null);
+  eq("missing channel resolves to null", await resolveEntity("post", "nope_ptext"), null);
+  eq("token with no separator resolves to null", await resolveEntity("post", "c1ptext"), null);
+  eq("token with an empty post id resolves to null", await resolveEntity("post", "c1_"), null);
+  eq("token with an empty channel id resolves to null", await resolveEntity("post", "_ptext"), null);
+  // Ids are alphanumeric only; anything else is not a real Firestore id.
+  eq("token with punctuation is rejected", await resolveEntity("post", "c1_pt/../../x"), null);
+
+  console.log("\n5c) post helpers");
+  eq("cloudThumbFor converts a Cloudinary video to a poster",
+    cloudThumbFor("https://res.cloudinary.com/x/video/upload/v1/clip.mp4"),
+    "https://res.cloudinary.com/x/video/upload/so_0,w_940/v1/clip.jpg");
+  eq("cloudThumbFor ignores non-Cloudinary urls", cloudThumbFor("https://cdn.test/clip.mp4"), "");
+  eq("cloudThumbFor ignores non-video urls", cloudThumbFor("https://res.cloudinary.com/x/image/upload/a.jpg"), "");
+  eq("postArtKind: poll wins over text", postArtKind({ type: "poll", pollOptions: {}, text: "x" }), "poll");
+  eq("postArtKind: image", postArtKind({ image: "u" }), "photo");
+  eq("postArtKind: video", postArtKind({ video: "u" }), "video");
+  eq("postArtKind: file", postArtKind({ fileUrl: "u" }), "file");
+  eq("postArtKind: audio", postArtKind({ audio: "u" }), "voice");
+  eq("postArtKind: plain text", postArtKind({ text: "hello" }), "text");
+  eq("postHeadline falls back to a generic line", postHeadline({}), "Post on Nexa");
+  eq("postHeadline uses the poll question", postHeadline({ type: "poll", pollQuestion: "Q?", text: "ignored" }), "Q?");
+  eq("postArtMeta formats a 90s voice note", postArtMeta({ duration: 90000 }, "voice"), "1m 30s voice note");
+  eq("postArtMeta counts one option singularly",
+    postArtMeta({ pollOptions: { a: {} } }, "poll"), "1 option");
+
+  console.log("\n5d) post landing page");
+  const postHtml = shareHtml("post", "c1_ptext", pt, "https://backend.test");
+  ok("post page has og tags for the post", /property="og:title" content="Shipping the new design system today\."/.test(postHtml));
+  ok("post page og:image is the generated card",
+    /property="og:image" content="https:\/\/backend\.test\/s\/post\/c1_ptext\/image\.png"/.test(postHtml));
+  ok("post page names the channel", /Nexa Design Weekly/.test(postHtml));
+  ok("post page shows the post text, not a generic name", /Shipping the new design system today\./.test(postHtml));
+  ok("post page CTA is post-specific", /Continue the conversation/.test(postHtml));
+  ok("post page does not render the generic avatar block", !/<img class="a"/.test(postHtml));
+  ok("post page still offers the browser escape hatch", /Open in browser/.test(postHtml));
+  // The escape hatch must land on the POST, not the bare dashboard — otherwise
+  // the desktop recipient arrives at an empty app with no idea what was shared.
+  ok("the browser escape hatch keeps the post deep link",
+    /<a class="g" href="https:\/\/nexa-qydr\.onrender\.com\/dashboard\.html\?post=c1_ptext"/.test(postHtml),
+    (postHtml.match(/<a class="g"[^>]*>/) || [""])[0]);
+  ok("post page keeps the app hand-off", /href="intent:\/\//.test(postHtml) && /data-scheme="nexa:\/\//.test(postHtml));
+  ok("post intent targets dashboard.html with the post param",
+    /intent:\/\/nexa-qydr\.onrender\.com\/dashboard\.html\?post=c1_ptext/.test(postHtml));
+  // The page legitimately carries its own <script> block, so assert the
+  // HEADLINE is escaped rather than that the document contains no script tag.
+  const escapedPost = shareHtml("post", "x", {
+    ...pt, headline: '<script>alert(1)</script>', title: '<script>alert(1)</script>',
+  }, "https://b.test");
+  ok("post headline is escaped", /&lt;script&gt;alert\(1\)/.test(escapedPost) && !/<script>alert/.test(escapedPost));
+
+  console.log("\n5e) post card rendering");
+  const textCard = await renderPostCard(pt);
+  ok("text post card renders", Buffer.isBuffer(textCard) && textCard.length > 1000, "bytes=" + (textCard && textCard.length));
+  for (const [name, ent] of [
+    ["photo", pp], ["video", pv], ["poll", pl], ["voice", pvo], ["file", pf],
+  ]) {
+    const buf = await renderPostCard(ent);
+    ok(name + " post card renders", Buffer.isBuffer(buf) && buf.length > 1000, "bytes=" + (buf && buf.length));
+  }
+  // A video post whose thumbnail cannot be fetched must still produce art
+  // (the drawn panel), never an empty hole.
+  const deadArt = await renderPostCard({
+    ...pv, artUrl: "https://127.0.0.1/nope.jpg", headline: "Motion test", channelName: "C", seed: "s",
+  });
+  ok("video post with a dead thumbnail still renders", Buffer.isBuffer(deadArt) && deadArt.length > 1000);
+  const noArt = await renderPostCard({
+    title: "A post with a very long headline that has to wrap across several lines to fit the card canvas properly",
+    headline: "A post with a very long headline that has to wrap across several lines to fit the card canvas properly",
+    channelName: "Nexa Design Weekly", artKind: "text", seed: "c:p",
+  });
+  ok("very long post headlines still render", Buffer.isBuffer(noArt) && noArt.length > 1000);
 
   console.log("\n" + (fail === 0 ? "\u2713 PASSED" : "\u2717 FAILED") + " — " + pass + " passed, " + fail + " failed");
   process.exit(fail === 0 ? 0 : 1);
