@@ -64,10 +64,12 @@ setTimeout(async () => {
   const forged = { Authorization: "Bearer FORGED" };
 
   console.log("\n1) anonymous callers are rejected");
-  // save-token is the ONE documented exception: the published APK posts its
-  // native token from Java with no Firebase token. Covered in section 7.
-  ok("save-token without auth is logged as legacy",
-    (await post("/api/save-token", { uid: "alice", token: "t" })) === 200);
+  // save-token is now CLOSED by default too: the unauthenticated path let
+  // anyone attach their own device to a victim's account and receive that
+  // person's notification previews. Both the web app and the Android shell
+  // now present an ID token.
+  ok("save-token without auth is rejected",
+    (await post("/api/save-token", { uid: "alice", token: "t" })) === 401);
   ok("send-notification needs auth", (await post("/api/send-notification", { targetUid: "bob", title: "x" })) === 401);
   ok("send-notification-bulk needs auth", (await post("/api/send-notification-bulk", { targetUids: ["b"], title: "x" })) === 401);
   ok("test-push needs auth", (await post("/api/test-push", { uid: "alice" })) === 401);

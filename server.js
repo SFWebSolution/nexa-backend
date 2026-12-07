@@ -2,7 +2,7 @@ require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
 const admin = require("firebase-admin");
-const { rateLimitPush, rateLimitToken } = require("./rate-limit");
+const { rateLimitPush, rateLimitToken, rateLimitAdmin } = require("./rate-limit");
 const { canNotify } = require("./push-authz");
 
 // Bump when shipping a behavioural change worth confirming in production.
@@ -28,6 +28,16 @@ app.use(cors({
   maxAge: 86400
 }));
 app.use(express.json({ limit: "256kb" }));
+
+/* Baseline security headers. This API returns JSON only, so the useful part is
+   telling browsers not to sniff it as HTML/script and not to frame it. */
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  next();
+});
 
 // Initialize Firebase Admin SDK
 if (!admin.apps.length) {
@@ -108,14 +118,19 @@ async function optionalUser(req, res, next) {
 
 /* Migration shim for /api/save-token ONLY — every other route requires auth.
    The published APK's MainActivity posts its native FCM token from Java, which
-   has no Firebase ID token to present, and Android WebView cannot obtain a web
-   push token either. Rejecting it outright would silently stop push for new
-   installs until a rebuilt APK ships.
-   Default ON so nothing breaks. It is the ONLY unauthenticated write left, it
-   is logged on every use, and callers that DO present a token are still held to
-   their own uid. Flip to "false" once the APK sends an Authorization header
-   (web -> NexaAndroid.setIdToken) to close the last gap. */
-const ALLOW_LEGACY_NATIVE_TOKEN = process.env.ALLOW_LEGACY_NATIVE_TOKEN !== "false";
+   has no Firebase ID token to present.
+
+   That shim was the last unauthenticated WRITE in the API, and it was a real
+   privacy hole: anyone who knew (or guessed) a uid could POST their own FCM
+   token to it and start receiving that person's notification previews. It is
+   now CLOSED BY DEFAULT. The web app already sends a Bearer token, and the
+   Android shell now receives one through NexaAndroid.setIdToken(...) and
+   forwards it, so both paths prove the account they are registering for.
+
+   A device on an APK older than the setIdToken build will fail to register
+   until it updates (the in-app update prompt handles that). Set
+   ALLOW_LEGACY_NATIVE_TOKEN=true only as a temporary, deliberate rollback. */
+const ALLOW_LEGACY_NATIVE_TOKEN = process.env.ALLOW_LEGACY_NATIVE_TOKEN === "true";
 
 /* The uid in the body must be the authenticated user's own. This is what stops
    an attacker attaching their FCM token to a victim's account. */
@@ -130,15 +145,74 @@ function requireSelf(req, res, uid) {
 // /api/admin/* can edit/ban/delete ANY user, so every call must carry the
 // X-Admin-Secret header matching the ADMIN_SECRET env var. admin.html sends
 // it via its ADMIN_SECRET const.
-function requireAdminSecret(req, res, next) {
+//
+// The secret used to be the ONLY check, compared with `!==`. Two problems:
+//   * a leaked secret was a permanent, universal admin key with no identity
+//     behind it, and
+//   * string `!==` exits at the first differing byte, so the comparison leaks
+//     the secret's prefix through response timing.
+// It is now a SECOND lock. The caller must also present a Firebase ID token
+// for a uid listed in ADMIN_UIDS, and the secret is compared in constant time.
+const crypto = require("crypto");
+
+function safeEqual(a, b) {
+  const ab = Buffer.from(String(a || ""), "utf8");
+  const bb = Buffer.from(String(b || ""), "utf8");
+  // timingSafeEqual throws on a length mismatch, which would itself be a
+  // timing signal; hash both sides to a fixed length first.
+  const ah = crypto.createHash("sha256").update(ab).digest();
+  const bh = crypto.createHash("sha256").update(bb).digest();
+  return crypto.timingSafeEqual(ah, bh) && ab.length === bb.length;
+}
+
+/* Admin identities. Two ways to authorise, checked AFTER the ID token verifies:
+     1. ADMIN_UIDS  — comma-separated Firebase uids (tightest; preferred)
+     2. ADMIN_EMAIL — the admin account's email, matched against the token's
+        own verified email claim (works with no extra setup)
+   ADMIN_EMAIL defaults to the account admin.html already pins, so the panel
+   keeps working out of the box; set ADMIN_UIDS to move off the email check.
+   Neither being usable refuses every call — a half-configured deploy must
+   never fall open. */
+const ADMIN_UIDS = String(process.env.ADMIN_UIDS || "")
+  .split(",").map((s) => s.trim()).filter(Boolean);
+const ADMIN_EMAIL = String(process.env.ADMIN_EMAIL || "neuro_stack@outlook.com")
+  .trim().toLowerCase();
+
+function isAdminIdentity(decoded) {
+  if (!decoded || !decoded.uid) return false;
+  if (ADMIN_UIDS.length) return ADMIN_UIDS.includes(String(decoded.uid));
+  const email = String(decoded.email || "").trim().toLowerCase();
+  return !!email && !!ADMIN_EMAIL && email === ADMIN_EMAIL;
+}
+
+async function requireAdminSecret(req, res, next) {
   const secret = process.env.ADMIN_SECRET;
   if (!secret) {
     return res.status(500).json({ success: false, error: "ADMIN_SECRET not configured on server" });
   }
-  if (req.get("X-Admin-Secret") !== secret) {
+  if (!safeEqual(req.get("X-Admin-Secret"), secret)) {
     return res.status(403).json({ success: false, error: "Forbidden" });
   }
-  next();
+
+  // Verify the caller's own Firebase identity. A stolen secret is useless
+  // without a signed-in admin account behind it.
+  try {
+    const header = req.get("Authorization") || "";
+    const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+    if (!match) {
+      return res.status(401).json({ success: false, error: "Admin sign-in required" });
+    }
+    const decoded = await admin.auth().verifyIdToken(match[1]);
+    if (!isAdminIdentity(decoded)) {
+      console.warn("Admin rejected: identity is not an admin");
+      return res.status(403).json({ success: false, error: "Forbidden" });
+    }
+    req.adminUid = decoded.uid;
+    next();
+  } catch (err) {
+    console.warn("Admin auth rejected:", err && err.code ? err.code : "unknown");
+    return res.status(401).json({ success: false, error: "Invalid or expired session" });
+  }
 }
 
 // Health check endpoint
@@ -181,14 +255,13 @@ app.get("/api/health", (req, res) => {
 app.post("/api/save-token", ALLOW_LEGACY_NATIVE_TOKEN ? optionalUser : requireUser, rateLimitToken, async (req, res) => {
   try {
     const { uid, token, ua, platform } = req.body;
-    // Authenticated callers may only touch their own account. The legacy path
-    // is the only unauthenticated case and is logged so it can be spotted.
+    // Every caller must prove the account it is registering for.
     if (req.authUid) {
       if (!requireSelf(req, res, uid)) return;
     } else if (!ALLOW_LEGACY_NATIVE_TOKEN) {
       return res.status(401).json({ success: false, error: "Sign-in required" });
     } else {
-      console.warn(`\u26a0\ufe0f  Unauthenticated save-token for ${uid} (legacy native path)`);
+      console.warn(`\u26a0\ufe0f  Unauthenticated save-token for ${uid} (legacy native path ENABLED)`);
     }
     if (!token) {
       return res.status(400).json({ error: "Missing uid or token" });
@@ -648,7 +721,7 @@ app.post("/api/send-notification", requireUser, rateLimitPush, async (req, res) 
  * POST /api/admin/edit-user
  * Body: { uid, displayName, email? }
  */
-app.post("/api/admin/edit-user", requireAdminSecret, async (req, res) => {
+app.post("/api/admin/edit-user", rateLimitAdmin, requireAdminSecret, async (req, res) => {
   try {
     const { uid, displayName, email } = req.body || {};
     if (!uid || typeof uid !== "string") {
@@ -681,7 +754,7 @@ app.post("/api/admin/edit-user", requireAdminSecret, async (req, res) => {
  * POST /api/admin/ban-user
  * Body: { uid, banned }
  */
-app.post("/api/admin/ban-user", requireAdminSecret, async (req, res) => {
+app.post("/api/admin/ban-user", rateLimitAdmin, requireAdminSecret, async (req, res) => {
   try {
     const { uid, banned } = req.body;
     if (!uid) {
@@ -724,7 +797,7 @@ app.post("/api/admin/ban-user", requireAdminSecret, async (req, res) => {
  * POST /api/admin/delete-user
  * Body: { uid }
  */
-app.post("/api/admin/delete-user", requireAdminSecret, async (req, res) => {
+app.post("/api/admin/delete-user", rateLimitAdmin, requireAdminSecret, async (req, res) => {
   try {
     const { uid } = req.body;
     if (!uid) {

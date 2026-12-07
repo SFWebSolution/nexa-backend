@@ -45,4 +45,16 @@ function rateLimitToken(req, res, next) {
   next();
 }
 
-module.exports = { rateLimitPush, rateLimitToken, take, WINDOW_MS };
+/* Admin routes ban/delete accounts. They are behind a secret AND a verified
+   admin identity, but an unthrottled endpoint is still a brute-force oracle:
+   every guess at the secret costs a request. 30/min per IP is far more than a
+   human admin needs and useless for grinding a long secret. */
+function rateLimitAdmin(req, res, next) {
+  const key = (req.ip || "anon") + ":admin";
+  if (!take(key, 30)) {
+    return res.status(429).json({ success: false, error: "Too many admin requests" });
+  }
+  next();
+}
+
+module.exports = { rateLimitPush, rateLimitToken, rateLimitAdmin, take, WINDOW_MS };
