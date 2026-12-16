@@ -2,8 +2,10 @@ require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
 const admin = require("firebase-admin");
-const { rateLimitPush, rateLimitToken, rateLimitAdmin } = require("./rate-limit");
+const { rateLimitPush, rateLimitToken, rateLimitAdmin, take } = require("./rate-limit");
 const { canNotify } = require("./push-authz");
+const { Resend } = require("resend");
+const reports = require("./reports");
 
 // Bump when shipping a behavioural change worth confirming in production.
 const RELEASE = "2026-11-post-cards";
@@ -1052,6 +1054,52 @@ function startAutoPushListener() {
       console.error("❌ Auto-push listener error:", err.message);
     });
 }
+
+// ── User reports ────────────────────────────────────────────────────────────
+/* Reports are emailed, not just stored. The old flow wrote to a Firestore
+   `reports` collection that nothing read, so every report silently went
+   nowhere. This route is auth'd (so a report is tied to a real account) and
+   rate-limited (so one account can't spam the inbox). */
+app.post("/api/send-report", requireUser, async (req, res) => {
+  // 5 reports/hour per account is far more than a human needs.
+  if (!take((req.authUid || "anon") + ":report", 5)) {
+    return res.status(429).json({ success: false, error: "Too many reports — please wait a bit" });
+  }
+
+  const norm = reports.normalizeReport(req.body);
+  if (!norm.ok) return res.status(400).json({ success: false, error: norm.error });
+
+  const report = Object.assign({}, norm.value, { uid: req.authUid });
+  const meta = { receivedAt: new Date().toUTCString() };
+  const mail = reports.buildReportEmail(report, meta);
+
+  // Without a key we cannot email. Say so loudly instead of pretending success,
+  // so a missing Render env var is visible rather than silent.
+  if (!process.env.RESEND_API_KEY) {
+    console.error("❌ Report email skipped: RESEND_API_KEY is not set");
+    return res.status(503).json({
+      success: false,
+      error: "Report email is not configured (RESEND_API_KEY missing)"
+    });
+  }
+
+  try {
+    const resend = new Resend(process.env.RESEND_API_KEY);
+    const out = await resend.emails.send({
+      from: reports.sender(),
+      to: reports.recipient(),
+      subject: mail.subject,
+      html: mail.html,
+      text: mail.text
+    });
+    if (out && out.error) throw new Error(out.error.message || "Resend rejected the message");
+    console.log(`📨 Report emailed to ${reports.recipient()} (from uid ${req.authUid})`);
+    return res.json({ success: true, id: out && out.data ? out.data.id : null });
+  } catch (err) {
+    console.error("❌ Report email failed:", err && err.message);
+    return res.status(502).json({ success: false, error: "Could not send the report email" });
+  }
+});
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
