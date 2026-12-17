@@ -144,17 +144,20 @@ function requireSelf(req, res, uid) {
   return true;
 }
 
-// /api/admin/* can edit/ban/delete ANY user, so every call must carry the
-// X-Admin-Secret header matching the ADMIN_SECRET env var. admin.html sends
-// it via its ADMIN_SECRET const.
+// /api/admin/* can edit/ban/delete ANY user, so every call must carry a
+// verified Firebase ID token for an allowlisted admin identity.
 //
-// The secret used to be the ONLY check, compared with `!==`. Two problems:
-//   * a leaked secret was a permanent, universal admin key with no identity
-//     behind it, and
-//   * string `!==` exits at the first differing byte, so the comparison leaks
-//     the secret's prefix through response timing.
-// It is now a SECOND lock. The caller must also present a Firebase ID token
-// for a uid listed in ADMIN_UIDS, and the secret is compared in constant time.
+// HISTORY: this used to be guarded by the shared ADMIN_SECRET header alone.
+// That was a permanent, universal admin key with no identity behind it, and the
+// comparison was a plain `!==` (a timing oracle on the secret). The identity
+// check below replaced it, and the secret has since been demoted to guarding
+// only the one-shot create-account bootstrap (the one route that cannot require
+// a token, because the caller has no account yet).
+//
+// The secret is now OPTIONAL here: if a caller still sends X-Admin-Secret it must
+// match (constant time), but admin.html no longer sends one at all — email +
+// password sign-in plus this token check is the whole gate. Accepting a missing
+// secret is what lets the backend deploy ahead of the frontend.
 const crypto = require("crypto");
 
 function safeEqual(a, b) {
@@ -188,16 +191,21 @@ function isAdminIdentity(decoded) {
 }
 
 async function requireAdminSecret(req, res, next) {
-  const secret = process.env.ADMIN_SECRET;
-  if (!secret) {
-    return res.status(500).json({ success: false, error: "ADMIN_SECRET not configured on server" });
-  }
-  if (!safeEqual(req.get("X-Admin-Secret"), secret)) {
-    return res.status(403).json({ success: false, error: "Forbidden" });
+  // Optional legacy second lock. admin.html stopped sending it when the panel
+  // moved to email + password sign-in; a caller that DOES send it must match.
+  const configured = process.env.ADMIN_SECRET;
+  const presented = req.get("X-Admin-Secret");
+  if (presented !== undefined && presented !== null && presented !== "") {
+    if (!configured) {
+      return res.status(500).json({ success: false, error: "ADMIN_SECRET not configured on server" });
+    }
+    if (!safeEqual(presented, configured)) {
+      return res.status(403).json({ success: false, error: "Forbidden" });
+    }
   }
 
-  // Verify the caller's own Firebase identity. A stolen secret is useless
-  // without a signed-in admin account behind it.
+  // Verify the caller's own Firebase identity. This is the real gate: a stolen
+  // or guessed secret cannot help without a signed-in admin account behind it.
   try {
     const header = req.get("Authorization") || "";
     const match = /^Bearer\s+(.+)$/i.exec(header.trim());
@@ -730,10 +738,13 @@ app.post("/api/send-notification", requireUser, rateLimitPush, async (req, res) 
    so the browser only ever asks "create this account" and never touches it.
 
    WHY IT IS SAFE TO EXPOSE: creating the admin account requires the ADMIN_SECRET
-   env var, which exists only on the server and in the operator's head — exactly
-   the same bar as the other admin routes. Without it the route is a 403. It is
+   env var, which exists only on the server and in the operator's head. It is
    also one-shot: once the account exists the route refuses, so it cannot be used
    to reset the password or take over later.
+
+   This is now the ONLY place the secret is still used. Every other admin route
+   authorizes on the verified Firebase ID token (see requireAdminSecret), because
+   the panel signs in with email + password and never handles the secret.
 
    It deliberately does NOT require a Bearer token: by definition the caller has
    no account yet. That is why it is the ONLY admin route without

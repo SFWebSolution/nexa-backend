@@ -76,21 +76,30 @@ setTimeout(async () => {
   const S = { "X-Admin-Secret": "test-secret-value" };
 
   console.log("\n1) the secret alone is not enough");
-  ok("no secret -> 403", (await post("/api/admin/ban-user", { Authorization: "Bearer ADMIN_TOKEN" })) === 403);
-  ok("wrong secret -> 403", (await post("/api/admin/ban-user", { "X-Admin-Secret": "nope", Authorization: "Bearer ADMIN_TOKEN" })) === 403);
-  ok("right secret, NO identity -> 401", (await post("/api/admin/ban-user", S)) === 401);
-  ok("right secret + forged token -> 401", (await post("/api/admin/ban-user", { ...S, Authorization: "Bearer FORGED" })) === 401);
-  ok("right secret + ordinary user -> 403", (await post("/api/admin/ban-user", { ...S, Authorization: "Bearer USER_TOKEN" })) === 403);
-  ok("right secret + token with no email -> 403", (await post("/api/admin/ban-user", { ...S, Authorization: "Bearer NOEMAIL_TOKEN" })) === 403);
+  ok("no identity -> 401", (await post("/api/admin/ban-user", S)) === 401);
+  ok("wrong secret + admin token -> 403", (await post("/api/admin/ban-user", { "X-Admin-Secret": "nope", Authorization: "Bearer ADMIN_TOKEN" })) === 403);
+  ok("forged token -> 401", (await post("/api/admin/ban-user", { ...S, Authorization: "Bearer FORGED" })) === 401);
+  ok("ordinary user -> 403", (await post("/api/admin/ban-user", { ...S, Authorization: "Bearer USER_TOKEN" })) === 403);
+  ok("token with no email -> 403", (await post("/api/admin/ban-user", { ...S, Authorization: "Bearer NOEMAIL_TOKEN" })) === 403);
 
   console.log("\n2) a real admin identity is accepted");
   ok("secret + admin token -> 200", (await post("/api/admin/ban-user", { ...S, Authorization: "Bearer ADMIN_TOKEN" })) === 200);
   ok("email match is case-insensitive -> 200", (await post("/api/admin/ban-user", { ...S, Authorization: "Bearer ADMIN_MIXED_CASE" })) === 200);
+  // The panel now signs in with email + password and sends NO secret, so the
+  // token alone must be enough. This is the contract admin.html depends on.
+  ok("admin token WITHOUT a secret -> 200", (await post("/api/admin/ban-user", { Authorization: "Bearer ADMIN_TOKEN" })) === 200);
+  ok("ordinary user without a secret -> 403", (await post("/api/admin/ban-user", { Authorization: "Bearer USER_TOKEN" })) === 403);
+  ok("no identity, no secret -> 401", (await post("/api/admin/ban-user", {})) === 401);
 
   console.log("\n3) every admin route is guarded, not just ban-user");
   for (const route of ["/api/admin/edit-user", "/api/admin/delete-user"]) {
     ok(`${route} rejects an ordinary user`, (await post(route, { ...S, Authorization: "Bearer USER_TOKEN" })) === 403);
     ok(`${route} rejects no identity`, (await post(route, S)) === 401);
+    // Auth passed => NOT 401/403. The status may still be 4xx from per-route
+    // validation (edit-user wants a displayName), which is the point: the
+    // identity gate let it through without a secret.
+    const st = await post(route, { Authorization: "Bearer ADMIN_TOKEN" });
+    ok(`${route} accepts an admin token with no secret`, st !== 401 && st !== 403);
   }
 
   console.log("\n4) the limiter throttles FAILED attempts (it must run BEFORE auth)");
