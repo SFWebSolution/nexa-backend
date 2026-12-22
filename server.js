@@ -354,7 +354,8 @@ app.post("/api/test-push", requireUser, rateLimitToken, async (req, res) => {
       "If you can see this, push notifications work on this device.",
       "/icon-192.png",
       { isCall: "false", chatUid: uid },
-      tokens
+      tokens,
+      uid
     );
     const { response, staleTokens } = await sendAndCleanup(payload, tokens, uid);
     if (staleTokens.length) {
@@ -445,7 +446,7 @@ app.post("/api/send-notification-bulk", requireUser, rateLimitPush, async (req, 
         continue;
       }
       if (!tokens.length) continue;
-      const payload = buildFCMPayload(title, body, icon, data, tokens);
+      const payload = buildFCMPayload(title, body, icon, data, tokens, uid);
       const { response, staleTokens } = await sendAndCleanup(payload, tokens, `bulk -> ${uid}`);
       devices += tokens.length;
       sent += response.successCount;
@@ -494,7 +495,7 @@ function sanitizeClickAction(value) {
   return s.slice(0, 512);
 }
 
-function buildFCMPayload(title, body, icon, data, tokens) {
+function buildFCMPayload(title, body, icon, data, tokens, recipientUid) {
   // FCM data values MUST all be strings
   const safeData = {};
   if (data && typeof data === "object") {
@@ -532,6 +533,13 @@ function buildFCMPayload(title, body, icon, data, tokens) {
   // several of a user's FCM tokens would stack instead of collapsing into one.
   // For messages we omit it entirely and let the SW derive `nexa-msg-<messageId>`;
   // only calls get the shared fixed tag so a new call replaces the old one.
+  /* Low-priority events are history-only. On web the service worker already
+     refuses to show; the android.notification block below would still buzz the
+     phone, so it is withheld for those tiers. The data payload still ships, so
+     the app records the event - it just does not interrupt anyone. */
+  const tier = String(data?.tier || "").toLowerCase();
+  const historyOnly = tier === "low";
+
   return {
     data: {
       title: notifTitle,
@@ -542,11 +550,24 @@ function buildFCMPayload(title, body, icon, data, tokens) {
       tag: isCall ? "nexa-incoming-call" : "",
       isCall: isCall ? "true" : "false",
       senderUid: data?.senderUid || "",
+      // WHO this push is for. The receiver's service worker buffers pushes
+      // that arrive while no page is open, and one browser profile can hold
+      // several accounts - without this the queue is anonymous and the first
+      // account to open drains everyone else's activity into its history.
+      // Set per recipient, so the bulk fan-out stamps each uid correctly.
+      recipientUid: String(recipientUid || data?.recipientUid || ""),
       // Explicit deep-link target for the native notification tap. Falls back to
       // the sender uid, which is what the web uses to open the 1:1 chat.
       chatUid: data?.chatUid || data?.senderUid || "",
       timestamp: String(Date.now()),
-      ...safeData
+      ...safeData,
+      /* Re-asserted AFTER the spread. `safeData` is caller-controlled, so a
+         request could otherwise overwrite recipientUid and have its push filed
+         under a different account's history - the same mis-attribution the
+         uid-scoped queue exists to prevent. The server is the authority on who
+         a push is for. */
+      recipientUid: String(recipientUid || ""),
+      chatUid: safeData.chatUid || ""
     },
 
     webpush: {
@@ -561,7 +582,10 @@ function buildFCMPayload(title, body, icon, data, tokens) {
     // Android app reliably show a system notification when the app is
     // backgrounded or killed. chatUid lets the native notification deep-link
     // straight into the right conversation on tap.
-    android: {
+    // A call always interrupts; a history-only event never does.
+    android: (historyOnly && !isCall) ? {
+      priority: "normal"
+    } : {
       priority: "high",
       notification: {
         title: notifTitle,
@@ -703,7 +727,7 @@ app.post("/api/send-notification", requireUser, rateLimitPush, async (req, res) 
     // Deduplicate tokens
     tokens = [...new Set(tokens)];
 
-    const payload = buildFCMPayload(title, body, icon, data, tokens);
+    const payload = buildFCMPayload(title, body, icon, data, tokens, targetUid);
     const { response, staleTokens } = await sendAndCleanup(payload, tokens, `user ${targetUid}`);
 
     // Clean up stale tokens from Firestore
