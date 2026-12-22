@@ -278,6 +278,26 @@ app.post("/api/save-token", ALLOW_LEGACY_NATIVE_TOKEN ? optionalUser : requireUs
     }
 
     const userRef = db.collection("users").doc(uid);
+
+    /* Only write when the token is genuinely new for this account.
+     *
+     * `users` is an UNBOUNDED listener in the dashboard, so every write to a
+     * user doc is re-read by every open client. Devices re-POST on every
+     * launch (deliberately - a token can be rotated server-side and must be
+     * re-registered), so without this guard a routine launch costs one write
+     * plus one read for every user in the app. Re-posting the same token is
+     * a no-op. */
+    const existingSnap = await userRef.get();
+    const existing = existingSnap.exists ? existingSnap.data() : {};
+    const existingTokens = Array.isArray(existing.fcmTokens) ? existing.fcmTokens : [];
+    const alreadyRegistered =
+      existingTokens.includes(token) ||
+      (existing.fcmToken === token && existingTokens.length === 0);
+    if (alreadyRegistered) {
+      invalidateTokenCache(uid);
+      return res.json({ success: true, alreadyRegistered: true, message: "Token already registered" });
+    }
+
     // Record per-token metadata so /api/push-diagnostics can show WHICH devices
     // are actually registered and WHEN. A device whose token never shows up here
     // never registered (permission denied, or the token POST never ran).
